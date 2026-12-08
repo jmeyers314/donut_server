@@ -73,9 +73,12 @@ def require_free(
 ) -> None:
     """Raise `error` unless `mount` can back `needed` bytes. See `shortfall`.
 
-    `error` is the caller's own exception type because the callers differ in
-    what a shortfall means: the producers fall back to encoding serially, while
-    the front-end has nothing to fall back to and refuses to start.
+    `error` is passed in rather than fixed here so that this module stays
+    free of any import from the one that calls it: a shortfall means "this
+    exposure cannot be assembled" to `daq`, and saying so in its own type
+    would otherwise cost a dependency in the wrong direction. The front end
+    asks `shortfall` directly, since it is deciding whether to start at all
+    rather than failing one piece of work.
     """
     free = shortfall(needed, mount)
     if free is None:

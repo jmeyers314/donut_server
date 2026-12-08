@@ -17,8 +17,15 @@ import argparse
 import os
 import secrets
 
-# Stdlib-only, so it does not breach this process's rule about keeping the stack
+# Stdlib-only, so neither breaches this process's rule about keeping the stack
 # out: see the note on uvicorn.run below.
+#
+# `clamp_threads` holds BLAS/OpenMP at one thread by being imported, so the
+# task's 8 fork workers don't each fork with a live thread pool. Here is early
+# enough, and measured: neither uvicorn nor fastapi imports numpy, so nothing
+# has bound a thread pool by the time the coordinator is imported -- which
+# verifies it at startup regardless.
+from lsst.ts.donut_server import clamp_threads  # noqa: F401  # isort: skip
 from lsst.ts.donut_server import endpoint
 
 
@@ -143,25 +150,6 @@ def main() -> None:
             "DONUT_SERVER_CALIB_BACKEND=butler needs a repo; pass --butler-repo "
             "(or export DONUT_SERVER_BUTLER_REPO)"
         )
-
-    # Before importing anything that pulls numpy: keep BLAS/OpenMP
-    # single-threaded so the task's 8 fork workers don't each fork with a live
-    # thread pool. This is for fork safety, not speed -- 1 vs 12 threads is a
-    # wall-time dead heat, but this numpy links OpenBLAS built with USE_OPENMP,
-    # and forking with live OpenMP threads is undefined behaviour.
-    #
-    # Setting these in-process is sufficient, and measured: neither uvicorn nor
-    # fastapi imports numpy, so nothing has bound a thread pool by the time
-    # coordinator is imported. coordinator._assert_single_threaded_blas()
-    # verifies it at startup regardless.
-    for var in (
-        "OMP_NUM_THREADS",
-        "OPENBLAS_NUM_THREADS",
-        "MKL_NUM_THREADS",
-        "VECLIB_MAXIMUM_THREADS",
-        "NUMEXPR_NUM_THREADS",
-    ):
-        os.environ.setdefault(var, "1")
 
     # Owned here so the path can be announced; logtail falls back to the same
     # cwd default when this is unset (e.g. coordinator's own smoke test).

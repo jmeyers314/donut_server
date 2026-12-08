@@ -47,28 +47,19 @@ in `coordinator_main`) so that the task's forks are safe.
 """
 from __future__ import annotations
 
-import os
-
-# Must happen before numpy import: keep BLAS/OpenMP single-threaded so 8
-# fork workers don't each fork with a live thread pool. bin.src/donutServer.py
-# sets the same vars before importing anything that pulls numpy, which is what
-# makes this order-independent in the real service; this block is the fallback
-# for anything that imports coordinator directly.
-# Verified at startup by _assert_single_threaded_blas.
-for _var in (
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-):
-    os.environ.setdefault(_var, "1")
+# Clamps BLAS/OpenMP on import, and must stay above every import that reaches
+# numpy, since that is the only point at which the limits still bind and the
+# task forks 8 workers. `isort: skip` is what keeps it here. `donutServer.py`
+# clamps the service as a whole; this covers anything that imports the
+# coordinator directly. Verified at startup by `assert_clamped`.
+from lsst.ts.donut_server import clamp_threads  # isort: skip
 
 import gc
 import glob
 import io
 import logging
 import multiprocessing as mp
+import os
 import re
 import threading
 import time
@@ -78,7 +69,6 @@ from multiprocessing import shared_memory
 from typing import Any, NamedTuple
 
 import pyarrow.parquet
-import threadpoolctl
 
 import lsst.afw.image as afwImage
 import lsst.ip.isr as ipIsr
@@ -89,8 +79,9 @@ import lsst.ip.isr as ipIsr
 # `daq` brings in `client` and so `requests`, which this process has no use for
 # -- but it is also where the DAQ assembly path and its warm-up live, and the
 # alternative is a lazy import inside the command loop, which would put an
-# import on the first exposure's critical path. Note `daq` sets the same five
-# BLAS/OpenMP vars this module does, by `setdefault`, so the two agree.
+# import on the first exposure's critical path. Note `daq` imports
+# `clamp_threads` as this module does, so whichever is imported first clamps
+# and the other is a no-op.
 from lsst.ts.donut_server import protocol
 from lsst.ts.donut_server import exposure_codec
 from lsst.ts.donut_server import daq
@@ -1787,7 +1778,7 @@ def run_ingest(
     # EXPECTED_SENSORS files to read, so more processes than that cannot help.
     workers = num_workers or NUM_WORKERS
     t0 = time.perf_counter()
-    with daq.ingested_exposures(
+    with daq.assembled_exposures(
         source, min(workers, daq.EXPECTED_SENSORS)
     ) as exposures:
         ingest_s = time.perf_counter() - t0
@@ -1945,38 +1936,6 @@ def check_calib_config() -> None:
         # first -- this is what makes the warning fatal instead of advisory.
         raise CalibConfigError(str(exc)) from exc
     backend.check()
-
-
-def _assert_single_threaded_blas() -> None:
-    """Check that the env block at the top of this module actually bound.
-
-    It only binds if this module is imported before numpy, and the failure is
-    silent: measured on an M3 Pro, an importer that loads numpy first leaves
-    OpenBLAS at 12 threads, which becomes 12 threads in every one of the 8 fork
-    workers. That costs no wall time (A/B'd: dead heat), but this numpy links
-    OpenBLAS built with USE_OPENMP, and forking with live OpenMP threads is
-    undefined behaviour -- so fail at startup rather than fork into it.
-
-    Uses threadpoolctl rather than ctypes.CDLL(None) to read the thread counts:
-    on Linux the loader opens libopenblas/libomp RTLD_LOCAL, so their symbols
-    aren't visible through a global handle even though the libraries are
-    loaded (confirmed: openblas_get_num_threads is exported by
-    libopenblasp*.so but unreachable via CDLL(None), raising
-    `undefined symbol`). macOS's flat namespace masked this. threadpoolctl
-    resolves each library's own path and dlopen()s it directly, so it works on
-    both platforms.
-    """
-    hot = {
-        info["prefix"]: info["num_threads"]
-        for info in threadpoolctl.threadpool_info()
-        if info["num_threads"] != 1
-    }
-    if hot:
-        raise RuntimeError(
-            f"thread pools not clamped: {hot}. Something imported numpy before "
-            "coordinator, so the thread-limit env vars never bound. Export them "
-            "before starting the process (see bin.src/donutServer.py)."
-        )
 
 
 def configure_logging() -> str:
@@ -2290,7 +2249,7 @@ def plot_flight_main(conn) -> None:
         pass
 
     assert threading.active_count() == 1, "plot flight must be single-threaded at fork time"
-    _assert_single_threaded_blas()
+    clamp_threads.assert_clamped("coordinator")
 
     conn.send({"ok": True, "event": "hello", "pid": os.getpid()})
 
@@ -2339,7 +2298,7 @@ def coordinator_main(conn, shm_name: str) -> None:
         pass
 
     assert threading.active_count() == 1, "coordinator must be single-threaded at fork time"
-    _assert_single_threaded_blas()
+    clamp_threads.assert_clamped("coordinator")
 
     global _SHM, _SHM_VIEW
     # track=False: the front-end created this block and is the only process that
