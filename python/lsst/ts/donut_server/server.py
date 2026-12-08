@@ -1023,8 +1023,8 @@ def rss_bytes(pid: Optional[int]) -> Optional[int]:
 def check_shm_capacity(n_flights: int, shm_size: int = SHM_SIZE) -> None:
     """Fail startup if the shared blocks cannot be backed by real pages.
 
-    `tmpfs.shortfall` explains what this prevents and why it has to be asked
-    before the block exists; on this side the SIGBUS lands mid-request, so the
+    A block short of pages is only discovered on write, where the kernel's
+    sole recourse is SIGBUS. On this side it lands mid-request, so the
     producer sees a closed socket with no status and the server leaves nothing
     behind but "Bus error (core dumped)".
 

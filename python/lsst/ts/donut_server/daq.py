@@ -851,7 +851,12 @@ def assembled_exposures(
         cursor += sizes[det_id]
     block_size = cursor
 
-    tmpfs.require_free(block_size, "this exposure", ExposureAssemblyError)
+    free = tmpfs.shortfall(block_size)
+    if free is not None:
+        mb = 1024 * 1024
+        raise ExposureAssemblyError(
+            f"{tmpfs.SHM_MOUNT} has {free / mb:.0f} MB free but this exposure needs {block_size / mb:.0f} MB"
+        )
 
     try:
         block = shared_memory.SharedMemory(create=True, size=block_size)

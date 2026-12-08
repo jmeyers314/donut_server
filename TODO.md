@@ -107,12 +107,15 @@ Scratch list, arbitrary order.
 
 - [ ] **Numpy docstrings throughout** — one file at a time, deliberately, so
       each pass doubles as a review of the file it touches. Done: `protocol.py`
-      (`0b4892f`), `exposure_codec.py` (`36e838f`), `daq.py` and
-      `clamp_threads.py`.
+      (`0b4892f`), `exposure_codec.py` (`36e838f`), `daq.py`,
+      `clamp_threads.py`, and `tmpfs.py`.
 
       The review half keeps paying: `daq.py` turned up a slot check that could
       never fire, a comment claiming a `BufferError` guard that does not
-      exist, and two unguarded `None`s in `resolve_exposure_dir`.
+      exist, and two unguarded `None`s in `resolve_exposure_dir`. `tmpfs.py`
+      turned up a redundant `require_free` wrapper, now gone: its one caller
+      raises from `shortfall` itself, which drops the injected exception type
+      and the `what` string that existed only to be formatted.
 
 - [ ] **Pre-commit checks** — configured but deliberately *not* installed as a
       git hook; run by hand per file as each is brought into compliance:
@@ -120,14 +123,21 @@ Scratch list, arbitrary order.
           env -u PYTHONPATH -u MYPYPATH pre-commit run --files <paths>
 
       Fully compliant so far — license, `ruff check`, `ruff format`, `mypy`:
-      `protocol.py`, `exposure_codec.py`, `daq.py`, `clamp_threads.py`, and
-      `test_protocol.py`, `test_exposure_codec.py`, `test_daq.py`.
+      `protocol.py`, `exposure_codec.py`, `daq.py`, `clamp_threads.py`,
+      `tmpfs.py`, and `test_protocol.py`, `test_exposure_codec.py`,
+      `test_daq.py`, `test_tmpfs.py`.
 
-      Two gotchas. The hook's `mypy` runs in its own virtualenv, so afw and
+      Three gotchas. The hook's `mypy` runs in its own virtualenv, so afw and
       numpy become `Any` and it is the weaker check — run the environment's
       own too, which is what caught `daq.py`'s `int | None` findings. And
       `disallow_untyped_defs` covers the tests: annotate rather than exempt,
       as `test_exposure_codec.py` does.
+
+      Third: compliance does not stay bought. Editing an already-compliant
+      file can take it back out — a hand-split f-string in `daq.py` was
+      rejoined onto one line by `ruff format`, since the repo's limit is 110
+      and only docstrings and comments are held to 79. Re-run the hooks on
+      any compliant file you touch, not just on the one being converted.
 
 - [ ] **License headers** — `insert-license` adds them. Done for the files
       listed above; the rest of the sources don't have them yet, and one pass
