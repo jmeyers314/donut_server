@@ -124,8 +124,8 @@ Scratch list, arbitrary order.
 
       Fully compliant so far — license, `ruff check`, `ruff format`, `mypy`:
       `protocol.py`, `exposure_codec.py`, `daq.py`, `clamp_threads.py`,
-      `tmpfs.py`, and `test_protocol.py`, `test_exposure_codec.py`,
-      `test_daq.py`, `test_tmpfs.py`.
+      `tmpfs.py`, `endpoint.py`, `imgtypes.py`, and `test_protocol.py`,
+      `test_exposure_codec.py`, `test_daq.py`, `test_tmpfs.py`.
 
       Three gotchas. The hook's `mypy` runs in its own virtualenv, so afw and
       numpy become `Any` and it is the weaker check — run the environment's

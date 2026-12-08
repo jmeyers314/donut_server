@@ -1,28 +1,43 @@
+# This file is part of donut_server.
+#
+# Developed for the Vera C. Rubin Observatory Telescope and Site Systems.
+# This product includes software developed by the LSST Project
+# (https://www.lsst.org).
+# See the COPYRIGHT file at the top-level directory of this distribution
+# for details of code ownership.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+
 """Where the service listens, and the default every client dials.
 
 One definition, because the port otherwise appears in four argparse defaults
 across three processes plus the docs, and a drift between any two of them is a
 connection refused with no hint as to which side is wrong.
 
-Stdlib-only, and imports nothing from this package, so importing it costs
-nothing and cannot pull `requests` or `lsst.afw` in behind it -- which is why a
-default host lives here rather than in `client`, where it would otherwise
-naturally go.
+Stdlib-only and imports nothing from this package, which is why the default
+host lives here rather than in `client`.
 
 `scripts/camera_hook.sh` is the one place the port is duplicated rather than
-imported: it is bash on the camera node and reads no environment by design, so
-it carries the number as a constant and a comment saying to keep the two in
-step.
-
-28861 rather than 8000: the 8000s collide with everything (8000 is Django's
-default and `http-alt` in practice), and a port *above* 32768 is worse than it
-looks, because that is where the standard Linux ephemeral range starts -- a
-listener there can find its own port held by some unrelated outbound connection
-at the moment it tries to bind, which fails only on restart and looks like
-nothing at all. 28861 is unassigned by IANA, below that range, and gamma/2.
+imported -- it is bash on the camera node -- and carries a comment saying to
+keep the two in step.
 """
+
 from __future__ import annotations
 
+# Deliberately below 32768, where the Linux ephemeral range starts: a listener
+# above it can find its port already held by an unrelated outbound connection,
+# which fails only on restart.
 DEFAULT_PORT = 28861
 
 # The loopback default, spelled as a URL because that is what every client's
