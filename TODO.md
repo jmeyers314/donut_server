@@ -42,12 +42,68 @@ Scratch list, arbitrary order.
       backend; `tests/test_daq.py`'s bit-for-bit reference tree does not, and
       needs somewhere to live either way. See the test-data item below.
 
-- [ ] **Try other HTM shard levels for the refcat** — if HTM7 is not worse than
-      HTM5, we can use it more directly and skip the reshard-at-prepare step.
-      **More thoughts to come on this one** — recorded here only so it is not
-      lost.
+- [x] **Try other HTM shard levels for the refcat** — measured, with
+      `--refcat-collection .../monster_20250219_aostrim_htm{5,6,7}` and the
+      standalone prepare→push smoke test. Cold refcat prepare on the r_57
+      field, `/repo/main` over GPFS with a PostgreSQL registry:
 
-- [ ] **Get ref cat from the butler too**
+      | source | prepare | source shards | htm7 shards | rows |
+      |---|---|---|---|---|
+      | files htm5 | 1.84 s | 10 | 160 | 1 148 693 |
+      | butler htm5 | 2.50 s | 10 | 160 | 1 148 693 |
+      | butler htm6 | 1.83 s | 24 | 96 | 694 897 |
+      | butler htm7 | **0.99 s** | 64 | 64 | 447 417 |
+
+      Identical science in all four: 63 donut rows, the same per-detector
+      counts, 28/28 groups fit.
+
+      **HTM7 wins, and not for the reason predicted.** The expectation was that
+      per-file read latency would dominate and that htm5's 6–9× fewer reads
+      would carry it. What actually dominates is how many rows a level's
+      envelope pulls in: level 7 tracks the `FIELD_RADIUS_DEG` circle 2.6×
+      more tightly than level 5, so there is simply less catalog to read and
+      rebuild — and no reshard at all.
+
+      **The ranking does not depend on the filesystem**, which is worth stating
+      because the numbers above cannot show it: all four are cold on one
+      filesystem, and the standing caveat was that GPFS per-file latency
+      inflates whatever reads more files. So the same loads were repeated with
+      the page cache hot, three trials each, which removes I/O:
+
+      | source | warm load | rows | rate |
+      |---|---|---|---|
+      | files htm5 | 1.18–1.30 s | 1 148 693 | ~930 krow/s |
+      | butler htm5 | 2.07–2.12 s | 1 148 693 | ~550 krow/s |
+      | butler htm6 | 1.34–1.48 s | 694 897 | ~500 krow/s |
+      | butler htm7 | 0.69–0.79 s | 447 417 | ~570 krow/s |
+
+      htm7 still wins at the limit of infinitely fast storage, so no storage
+      upgrade can reverse the order. The cold-minus-warm gap is the I/O term:
+      ~0.6 s over 10 files for the files tree (~60 ms each, the per-file
+      latency the earlier estimate was about) against ~0.26 s over 64 datasets
+      plus the registry query for htm7 — so faster storage *widens* htm7's
+      lead rather than closing it.
+
+      What is still machine-dependent is the absolute cost, and one asymmetry
+      inside it: the files path is the most CPU-efficient per row (~930 against
+      ~570 krow/s — astropy parse plus column assignment beats `butler.get`
+      plus a deep-copied subset), it simply reads 2.6× more rows than it needs.
+      A machine where parse is much cheaper therefore shrinks the margin, which
+      is the likely explanation for the ~0.5–0.7 s this file's acceptance
+      criteria record for the files path on other hardware. It would have to
+      make 700k surplus rows nearly free to change the answer.
+
+      So the remaining question is only whether to **make htm7 the default**,
+      which means an htm7 collection on the production host and retiring the
+      `files` backend with it. The 50 ms/dataId trap matters here: at level 7 a
+      pointing is 64 shards, so bulk ref resolution is what keeps this at 1 s.
+      See `Reference Catalog Storage.md` for the storage-format measurements,
+      whose GPFS caveats still stand for everything there.
+
+- [x] **Get ref cat from the butler too** — `DONUT_SERVER_REFCAT_COLLECTION`
+      selects `ButlerRefCatBackend`; the file backend stays as the default. The
+      shard level is discovered from the dataset type rather than configured,
+      which is what makes the item above a one-variable experiment.
 
 - [ ] **Numpy docstrings throughout** — one file at a time, deliberately, so
       each pass doubles as a review of the file it touches. Done: `protocol.py`

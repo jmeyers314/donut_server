@@ -1,7 +1,12 @@
-"""Guards on the level-5 -> level-7 reference catalog bridge.
+"""Guards on the source -> level-7 reference catalog bridge.
 
 The geometry and schema tests need no data. The reshard round trip does, and is
 skipped when `ref_cat/` is absent, like the raw codec test.
+
+The `files` backend is what these exercise, and it is pinned per test rather than
+inherited: a developer shell with DONUT_SERVER_REFCAT_BACKEND=butler exported
+would otherwise point them all at a repo. The butler backend has its own module,
+`test_refcat_backend_butler.py`.
 """
 import glob
 import os
@@ -91,7 +96,23 @@ def test_shard_ids_reject_bad_pointings():
 
 def test_shard_ids_are_all_level_5():
     for shard_id in refcat_store.shard_ids_for_pointing(*BORESIGHT):
-        assert HtmPixelization.level(shard_id) == refcat_store.SHARD_LEVEL
+        assert HtmPixelization.level(shard_id) == refcat_store.FILES_LEVEL
+
+
+def test_shard_ids_at_a_finer_level_are_the_children_of_the_coarser_ones():
+    """The level plumbing, without needing a backend configured at that level.
+
+    A level-6 envelope of the same circle must be covered by the children of the
+    level-5 one -- not equal to all of them, since a child can miss a circle its
+    parent meets, but never reaching outside the parents. This is what makes an
+    htm6 or htm7 collection comparable to the htm5 tree over one pointing.
+    """
+    parents = set(refcat_store.shard_ids_for_pointing(*BORESIGHT, level=5))
+    children = refcat_store.shard_ids_for_pointing(*BORESIGHT, level=6)
+
+    assert children, "a level-6 envelope cannot be empty"
+    assert {child >> 2 for child in children} <= parents
+    assert all(HtmPixelization.level(child) == 6 for child in children)
 
 
 def test_load_level_matches_the_connection():
@@ -182,7 +203,7 @@ def shards():
 
 
 def test_children_are_exactly_the_16_of_the_parent(shards):
-    first = RESHARD_SHARD_ID * 4 ** (refcat_store.LOAD_LEVEL - refcat_store.SHARD_LEVEL)
+    first = RESHARD_SHARD_ID * 4 ** (refcat_store.LOAD_LEVEL - refcat_store.FILES_LEVEL)
     assert sorted(shards) == list(range(first, first + 16))
 
 
@@ -216,12 +237,30 @@ def test_catalogs_carry_a_refcat_format_version(shards):
 
 
 @pytest.fixture(autouse=True)
+def files_backend(monkeypatch):
+    """Pin the backend these tests are about, whatever the shell exported."""
+    monkeypatch.setenv("DONUT_SERVER_REFCAT_BACKEND", "files")
+
+
+@pytest.fixture(autouse=True)
 def clean_shard_cache():
     """_SHARD_CACHE is module-level and shared across stores, so a test that
     asserts on what a fresh store had to load is otherwise order-dependent."""
     refcat_store._SHARD_CACHE.clear()
     yield
     refcat_store._SHARD_CACHE.clear()
+
+
+# The cache is keyed by (backend name, shard id), so the tests below say which
+# backend they mean once rather than spelling the tuple out per id.
+FILES = refcat_store.FilesRefCatBackend.name
+
+
+def ensure_shards(*shard_ids):
+    """`_ensure_shards` for the files backend, which is what these tests drive."""
+    return refcat_store._ensure_shards(
+        refcat_store.FilesRefCatBackend(), frozenset(shard_ids)
+    )
 
 
 @pytest.mark.skipif(not SHARD_PATHS, reason=NO_SHARDS)
@@ -249,12 +288,12 @@ def test_a_slew_loads_only_the_shards_it_does_not_already_have():
 
     store = refcat_store.RefCatStore()
     first = store.ensure(*BORESIGHT)
-    assert first["n_shards_loaded"] == first["n_level5_files"]
+    assert first["n_shards_loaded"] == first["n_source_shards"]
 
     second = store.ensure(*slewed)
     assert not second["reused"]  # the set really did change
     assert second["n_shards_reused"] == len(overlap)
-    assert second["n_shards_loaded"] == second["n_level5_files"] - len(overlap)
+    assert second["n_shards_loaded"] == second["n_source_shards"] - len(overlap)
 
 
 @pytest.mark.skipif(not SHARD_PATHS, reason=NO_SHARDS)
@@ -267,32 +306,55 @@ def test_a_second_store_at_the_same_pointing_reads_nothing():
 
     assert not fresh["reused"]  # a fresh store's own shard set was empty
     assert fresh["n_shards_loaded"] == 0
-    assert fresh["n_shards_reused"] == fresh["n_level5_files"]
+    assert fresh["n_shards_reused"] == fresh["n_source_shards"]
 
 
 @pytest.mark.skipif(not SHARD_PATHS, reason=NO_SHARDS)
 def test_shard_cache_cap_evicts_least_recently_used(monkeypatch):
-    monkeypatch.setattr(refcat_store, "SHARD_CACHE_CAP", 3)
+    # The cap is in rows, and shard sizes are data-dependent, so size it from
+    # the shards themselves: exactly enough for the three that should survive.
+    ensure_shards(12345, 12346, 12347, 12348)
+    rows = {key[1]: entry.n_rows for key, entry in refcat_store._SHARD_CACHE.items()}
+    refcat_store._SHARD_CACHE.clear()
+    assert rows[12346] > 0, "the LRU victim must be non-empty or the cap never bites"
+    monkeypatch.setattr(
+        refcat_store, "SHARD_CACHE_ROWS", rows[12345] + rows[12347] + rows[12348]
+    )
 
-    refcat_store._ensure_shards(frozenset({12345, 12346}))
-    refcat_store._ensure_shards(frozenset({12345, 12347}))  # touches 12345
-    refcat_store._ensure_shards(frozenset({12348}))  # over cap: drops 12346
+    ensure_shards(12345, 12346)
+    ensure_shards(12345, 12347)  # touches 12345
+    ensure_shards(12348)  # over cap: drops 12346
 
-    assert set(refcat_store._SHARD_CACHE) == {12345, 12347, 12348}
+    assert set(refcat_store._SHARD_CACHE) == {
+        (FILES, 12345), (FILES, 12347), (FILES, 12348)
+    }
 
 
 @pytest.mark.skipif(not SHARD_PATHS, reason=NO_SHARDS)
 def test_a_wanted_set_larger_than_the_cap_is_still_returned_whole(monkeypatch):
-    """Eviction runs after composition, so asking for more parents than the cap
-    holds must not lose children on the way out."""
-    monkeypatch.setattr(refcat_store, "SHARD_CACHE_CAP", 1)
-    wanted = frozenset({12345, 12346})
+    """Eviction runs after composition and spares the live set, so asking for
+    more rows than the cap holds must neither lose children on the way out nor
+    forget what the caller is about to hand to the task."""
+    monkeypatch.setattr(refcat_store, "SHARD_CACHE_ROWS", 1)
 
-    shards, loaded = refcat_store._ensure_shards(wanted)
+    shards, loaded = ensure_shards(12345, 12346)
 
     assert loaded == 2
     assert len(shards) == 32  # 16 level-7 children per level-5 parent
-    assert len(refcat_store._SHARD_CACHE) == 1
+    assert set(refcat_store._SHARD_CACHE) == {(FILES, 12345), (FILES, 12346)}
+
+
+@pytest.mark.skipif(not SHARD_PATHS, reason=NO_SHARDS)
+def test_the_cap_evicts_once_the_live_pointing_moves_on(monkeypatch):
+    """The live set outranks the cap only while it is live: the parents spared
+    above must go as soon as a different pointing asks."""
+    monkeypatch.setattr(refcat_store, "SHARD_CACHE_ROWS", 1)
+    ensure_shards(12345, 12346)
+    assert len(refcat_store._SHARD_CACHE) == 2
+
+    ensure_shards(12347)
+
+    assert set(refcat_store._SHARD_CACHE) == {(FILES, 12347)}
 
 
 @pytest.mark.skipif(not SHARD_PATHS, reason=NO_SHARDS)

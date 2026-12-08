@@ -28,6 +28,13 @@ repo), and `ButlerCalibBackend` resolves them from a real repo the way
 identity is what the two caches are keyed on, so a recertification that changes
 which datasets a filter resolves to invalidates the right half by itself.
 
+The reference catalog has backends of its own, in `refcat_store.py` and selected
+the same way: `<htmid>.fits` files under `DONUT_SERVER_REFCAT_DIR` (the default)
+or a butler collection named by `DONUT_SERVER_REFCAT_COLLECTION`. Nothing here
+depends on which, or on the HTM level the shards arrive at -- the store hands out
+level-7 catalogs either way, and the only place the level is visible is the
+push-time coverage check, which asks the store what level its ids are.
+
 Per job, `run_job` hands one `ExposureF` per sensor to a hand-built in-memory
 Butler and calls the real `DonutBlitzCornerTask.runQuantum()`. Where those
 exposures came from is its caller's business: `run_push` rebuilds them out of
@@ -385,9 +392,15 @@ class CalibTimeError(RuntimeError):
 
 
 class CalibConfigError(RuntimeError):
-    """The configured calib backend cannot work, whatever the request.
+    """A configured data backend cannot work, whatever the request.
 
-    Raised only from `check_calib_config`, before the hello, and distinct from
+    Named for the calibs, which is where it started, but `check_refcat_config`
+    raises it too: the two failures are the same failure -- an operator typo in a
+    path or a collection name -- and the front-end's response to either is the
+    same, so a second exception type would only make `Coord._bring_up` catch
+    both.
+
+    Raised only from the startup checks, before the hello, and distinct from
     the two above because it is not about one request: a mistyped repo path or a
     collection chain that names nothing is wrong for every /prepare that will
     ever arrive, so there is no child a restart could produce that would behave
@@ -1539,11 +1552,17 @@ def build_quantum_context(
     # Exact coverage check rather than an angular tolerance on the boresight: a
     # prepare/push pointing mismatch would otherwise degrade astrometry silently
     # instead of failing, the same failure mode the filter cross-check guards.
-    uncovered = _REFCAT_STORE.uncovered(refcat_store.shard_ids_for_exposures(exposures))
+    # The store's own level, not the configured backend's: the two agree unless
+    # the environment changed under a running server, and in that case the set
+    # that was actually loaded is the only one worth comparing against.
+    level = _REFCAT_STORE.level
+    uncovered = _REFCAT_STORE.uncovered(
+        refcat_store.shard_ids_for_exposures(exposures, level=level)
+    )
     if uncovered:
         raise RuntimeError(
             f"refcat shards loaded at prepare do not cover these raws: missing "
-            f"level-{refcat_store.SHARD_LEVEL} shard(s) {sorted(uncovered)}. The "
+            f"level-{level} shard(s) {sorted(uncovered)}. The "
             "boresight given to prepare does not match the raws."
         )
 
@@ -1929,13 +1948,47 @@ def check_calib_config() -> None:
     """
     try:
         backend = calib_backend()
+        backend.check()
+    except CalibConfigError:
+        # Already the right type, and already phrased for an operator.
+        raise
     except RuntimeError as exc:
         # An unknown DONUT_SERVER_CALIB_BACKEND, or a backend whose required
         # variable is unset. Both are env typos with the same remedy as a bad
         # repo, and donutServer.py's startup banner already warns about the
         # first -- this is what makes the warning fatal instead of advisory.
+        #
+        # `check` is inside the try for the second of those: an unset
+        # DONUT_SERVER_CALIB_DIR reaches it as a bare RuntimeError out of
+        # calib_dir(), which used to leave bring-up to report a traceback for
+        # what is a one-line operator fix.
         raise CalibConfigError(str(exc)) from exc
-    backend.check()
+
+
+def check_refcat_config() -> None:
+    """Fail now if the configured refcat backend could never serve a request.
+
+    The refcat half of `check_calib_config`, and called from the same place for
+    the same reasons -- see that docstring. Everything it catches presents
+    identically without it: a mistyped directory or collection leaves both
+    flights up and /health ready while every /prepare 500s.
+
+    One thing it does beyond catching typos: under the butler backend it resolves
+    the dataset type, which is where the shard level comes from. That makes a
+    collection whose shards are finer than the refCat connection fatal at startup
+    rather than at the first push, and it warms the memo so no /prepare pays for
+    the lookup.
+
+    Every failure is retagged as CalibConfigError, which the front-end already
+    treats as a non-retryable bring-up failure; refcat_store raises plain
+    RuntimeErrors because it is imported by code that has no view of what a
+    startup failure means.
+    """
+    try:
+        backend = refcat_store.refcat_backend()
+        backend.check()
+    except RuntimeError as exc:
+        raise CalibConfigError(str(exc)) from exc
 
 
 def configure_logging() -> str:
@@ -2314,6 +2367,7 @@ def coordinator_main(conn, shm_name: str) -> None:
     # whose traceback is the right surface for a bug; this is not a bug.
     try:
         check_calib_config()
+        check_refcat_config()
     except CalibConfigError as exc:
         conn.send({"ok": False, "event": "fatal", "error": str(exc)})
         # Explicit, rather than returning and letting the finally below run: the

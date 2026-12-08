@@ -177,7 +177,31 @@ from the 880 GB level-7 original: rows `phot_g_mean` mag ≤ 18 (matching the ta
 
 The task's `refCat` connection declares `dimensions=("htm7",)`. `refcat_store.py` bridges that gap by
 resharding to level 7 **in memory** at prepare; its module docstring records the two facts that force the
-shape of the code. The payoff: level-5 shards handed to the loader directly cost **1268 ms on the push
+shape of the code — and which of them the backend in use retires.
+
+Where the shards come from is a backend, selected the way the calib one is. `files` (the default) reads
+the tree above; `butler` reads a collection of real afw refcats named by `DONUT_SERVER_REFCAT_COLLECTION`,
+which retires the astropy conversion entirely — those catalogs arrive with their own schema and their own
+`REFCAT_FORMAT_VERSION`. The same dataset exists as `u/jmeyers3/refcats/monster_20250219_aostrim_htm{5,6,7}`,
+and the **shard level is discovered**, off the dataset type's single `htmN` dimension, so comparing the
+three is one environment variable rather than a code change. Two consequences worth knowing: refs are
+resolved in one bulk query (per-dataId `find_dataset` measured 50 ms each, 5.6 s against 0.28 s over a
+pointing), and a level-7 collection skips the reshard altogether.
+
+Measured cold on the r_57 field, `/repo/main` over GPFS: refcat prepare is **1.84 s** from the files
+tree, **2.50 s** from the htm5 collection, **1.83 s** from htm6 and **0.99 s** from htm7 — with
+identical output (63 donut rows, 28/28 groups) in every case. The win is not fewer, larger reads but
+the opposite: a level-7 envelope of the `FIELD_RADIUS_DEG` circle holds 447k rows against level 5's
+1.15M, so being at the connection's own level beats resharding a coarser shard that overshoots the
+field by 2.6×.
+
+Repeating those loads with the page cache hot removes I/O and shows the ranking is not an artefact of
+GPFS: 1.25 s files / 2.10 s htm5 / 1.40 s htm6 / **0.73 s htm7**, so htm7 wins even against
+infinitely fast storage, and the I/O term it sheds (~60 ms per level-5 file) is the one that would
+shrink. The per-row rates run the other way — ~930 krow/s for the files path against ~570 for the
+butler one — so the files tree is the cheaper parse and loses only by reading rows the field does not
+need. That is the term a faster CPU shrinks, and the likely reason the acceptance criteria below
+record ~0.5–0.7 s for the same files path on other hardware. The payoff: level-5 shards handed to the loader directly cost **1268 ms on the push
 critical path**, level-7 reshards **118 ms**, bit-identically. Level 8 buys 38 ms more but needs the
 DatasetType declared `htm8` against a connection that says `htm7`, so level 7 wins. A one-time on-disk
 reshard to 131k files was rejected: it still needs the astropy→afw conversion, gains only
@@ -195,8 +219,11 @@ Two non-obvious requirements, both of which fail confusingly:
 1. **The refCat dataId must carry a dimension record**, or shard filtering on `dataId.region` surfaces as
    `AttributeError: 'NoneType' object has no attribute 'intersects'`. skypix regions are pure geometry, so
    the record needs no Registry — `universe["htm7"].RecordClass(...)` then `.expanded({...})`.
-2. **Every shard catalog must share one `Schema` *object*.** Otherwise `loadRegion` raises `TypeError:
-   Reference catalogs have mismatching schemas`, so `refcat_store.schema()` is a module singleton.
+2. **Every shard catalog must share one `Schema`.** Otherwise `loadRegion` raises `TypeError:
+   Reference catalogs have mismatching schemas`, so `refcat_store.schema()` is a module singleton for the
+   `files` path. The butler path needs no singleton — afw `Schema` compares by value, and a deep-copied
+   subset keeps its parent's — but it does need the deep copy: a masked subset is non-contiguous, and that
+   copy is also what carries the metadata the point above depends on.
 
 One benign warning per detector is expected: "Proper motion correction not available for this reference
 catalog" — the column cut dropped `pm_ra`/`pm_dec`/`epoch` and `requireProperMotion` defaults to `False`.
@@ -243,7 +270,8 @@ the repo root, and the three data trees are located by `DONUT_SERVER_{CALIB,REFC
   Stdlib-only on purpose, so it stays cheap for the web process.
 - `exposure_codec.py` — `ExposureF` <-> wire bytes. Imported by `client.py` and `coordinator.py`, never by
   `protocol.py`.
-- `refcat_store.py` — the level-5 → level-7 bridge: shared `Schema`, HTM geometry
+- `refcat_store.py` — the source → level-7 bridge: the two backends
+  (`FilesRefCatBackend`, `ButlerRefCatBackend`), shared `Schema` for the first of them, HTM geometry
   (`shard_ids_for_pointing`, `shard_ids_for_exposures`), `htm_data_id`, `load_and_reshard`, `RefCatStore`
   cache. Imported only by `coordinator.py`.
 - `coordinator.py` — the engine: both stores, prepare-time loading, `reconstruct_exposures`,
@@ -255,7 +283,9 @@ the repo root, and the three data trees are located by `DONUT_SERVER_{CALIB,REFC
 - `client.py` — test producer: exposure discovery/selection, boresight read, encoding, parquet decode.
 - `tests/` — protocol framing/layout, codec round trip, client discovery, result serialization and summary,
   refcat geometry/schema/reshard. Data-dependent parts skip when `DONUT_SERVER_RAW_DIR` or
-  `DONUT_SERVER_REFCAT_DIR` is unset or empty.
+  `DONUT_SERVER_REFCAT_DIR` is unset or empty. `test_refcat_backend_butler.py` is the butler half,
+  skipped without a repo and a collection, and level-agnostic so the same suite can be pointed at an
+  htm5, htm6 or htm7 collection in turn.
   `test_coord_lifecycle.py` drives `Coord` against `tests/fake_coordinator.py` through its ctor seams
   (`target`, `target_args`, `shm_size`, `max_restart_attempts`, `backoff`, `on_restart`), so it imports no
   LSST code and needs no calibs. The fake's `target` must stay a module-level function — spawn pickles by
@@ -378,7 +408,7 @@ bin/donutClient.py --token <tok> --visit 2026071300478 --wait 60
 
 The client prints the boresight, per-stage timings, the result summary, and real Zernikes
 (`zk_deviation_ccs`, shape (n, 27), microns). For the r_57 exposure expect boresight
-`ra=283.6660 dec=-28.1326`; prepare reporting `n_level5_files: 10`, `n_level7_shards: 160`,
+`ra=283.6660 dec=-28.1326`; prepare reporting `n_source_shards: 10`, `n_level7_shards: 160`,
 `n_rows: 1148693` in ~0.5–0.7 s cold and ~0.0003 s on a repeat; `n_input_datasets: 208`; and **63 donut
 rows** across 8 detectors with 28/29 groups fit. `donut_id` values are Gaia source ids (e.g.
 `6761235373898405888`) — the quickest confirmation the refcat path ran rather than a blind fallback, as is

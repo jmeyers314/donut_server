@@ -68,7 +68,7 @@ environment variable, so the data need not live in the checkout:
 |---|---|---|---|
 | `DONUT_SERVER_RAW_DIR` | **client** | 5.1 G | real corner-sensor raws, overscan present, ISR-ready |
 | `DONUT_SERVER_CALIB_DIR` | server | 4.8 G | ptc/linearizer/crosstalk per detector; flats and intrinsic Zernikes per physical_filter |
-| `DONUT_SERVER_REFCAT_DIR` | server | 23 G | Gaia level-5 shards, resharded to level 7 at prepare time |
+| `DONUT_SERVER_REFCAT_DIR` | server | 23 G | Gaia level-5 shards, resharded to level 7 at prepare time (or a butler collection — see below) |
 
 `DONUT_SERVER_RAW_DIR` is read by `client.py` alone (and `--raw-dir` overrides
 it), and holds *assembled* raws. The server never opens one of those: they
@@ -95,9 +95,12 @@ export DONUT_SERVER_STAMP_DIR=$PWD/stamps
 ```
 
 Unset is a loud `RuntimeError` naming the variable, not a silent empty result — but only in the
-process that needs it, and only when it needs it. A server with no `DONUT_SERVER_RAW_DIR` starts and
-serves jobs normally; one with no `DONUT_SERVER_CALIB_DIR` starts too, and fails at the first
-`/prepare` (unless `-b` put it on the butler backend, which needs no calib tree). The
+process that needs it. A server with no `DONUT_SERVER_RAW_DIR` starts and serves jobs normally,
+since it never opens an assembled raw. The calib and refcat trees are different: the coordinator
+checks both before it reports ready, so a missing one is a bring-up failure naming the variable
+rather than a server that looks healthy and 500s on every `/prepare`. Neither is wanted when a
+backend replaces it — `-b` needs no calib tree and `--refcat-collection` needs no shard
+directory. The
 data-dependent tests skip when unset, so `scons`/`pytest` still pass without the data — check the
 skip count.
 
@@ -128,6 +131,49 @@ the only input the butler backend needs that the files one cannot use, so it
 carries the choice. `DONUT_SERVER_CALIB_BACKEND` remains the backend's own
 contract — the launcher derives it, and exporting it is how you pin a backend
 the flags cannot express.
+
+### The reference catalog from a butler collection instead
+
+Same shape, for the same reason, and **naming a collection is what selects it**:
+
+```zsh
+bin/donutServer.py --refcat-collection u/jmeyers3/refcats/monster_20250219_aostrim_htm5
+bin/donutServer.py                                      # the <htmid>.fits tree
+```
+
+| variable | flag | default | meaning |
+|---|---|---|---|
+| `DONUT_SERVER_REFCAT_COLLECTION` | `--refcat-collection` | — | comma-separated, highest priority first; giving it implies `=butler` |
+| `DONUT_SERVER_REFCAT_REPO` | `--refcat-repo` | `DONUT_SERVER_BUTLER_REPO` | where to find that collection, when it is not the calib repo |
+| `DONUT_SERVER_REFCAT_BACKEND` | — | `files` | `files` or `butler`; derived from the above, rarely set by hand |
+| `DONUT_SERVER_REFCAT_DATASET_TYPE` | — | discovered | only needed if a collection holds more than one dataset type |
+
+What the butler path buys beyond provenance is that **the shard level stops being
+a constant**. The files tree can only be level 5 — its filenames say so — while a
+collection's level is read off its dataset type's `htmN` dimension at startup, so
+the same data sharded three ways is three values of one variable and nothing else:
+
+```zsh
+for lvl in 5 6 7; do ... --refcat-collection u/jmeyers3/refcats/monster_20250219_aostrim_htm$lvl; done
+```
+
+The level is never configured, only discovered, so it cannot contradict the data;
+a collection sharded *finer* than the task's `htm7` connection is rejected at
+startup rather than at the first push. What the task is handed is level-7 catalogs
+either way — the reshard happens at prepare time, and at level 7 there is nothing
+to reshard. The prepare timings report `source_level` and `n_source_shards`, which
+is how you tell which path actually ran.
+
+Both backends read the same stars: `tests/test_refcat_backend_butler.py` compares
+them column for column over a shard, and skips unless both are configured.
+
+Measured cold on the r_57 field against `/repo/main` over GPFS, refcat prepare is
+1.84 s from the files tree, 2.50 s from htm5, 1.83 s from htm6 and **0.99 s from
+htm7**, with identical output. Finer wins because the envelope is tighter — 447k
+rows at level 7 against 1.15M at level 5 for the same circle — not because the
+reads are fewer. Warm, which takes the filesystem out of it, the order is the
+same (1.25 / 2.10 / 1.40 / 0.73 s), so this is not a GPFS artefact. The default
+is still `files` because it needs no repo.
 
 **A flag is a way of setting its variable**, which is the only transport that
 reaches the coordinator children, so precedence is the usual
@@ -604,8 +650,10 @@ Acceptance criteria for the r_57 exposure — a packaging or refactoring change 
 path, so any movement here means import order or thread clamping regressed:
 
 - boresight `ra=283.6660 dec=-28.1326`
-- prepare: `n_level5_files: 10`, `n_level7_shards: 160`, `n_rows: 1148693`
-  (~0.5–0.7 s cold, ~0.0003 s on a repeat)
+- prepare: `source_level: 5`, `n_source_shards: 10`, `n_level7_shards: 160`, `n_rows: 1148693`
+  (~0.5–0.7 s cold, ~0.0003 s on a repeat). These are the level-5 numbers; a finer
+  collection envelopes the same circle more tightly, so it loads fewer shards and
+  fewer rows, and only `source_level: 5` is comparable to the line above
 - prepare `task`: `reused: false` and ~0.14 s on the first prepare or any changed override list,
   `reused: true` and ~0 s on a repeat. `calib` must stay `reused: true` across an override-only
   change — if it reloads, the two guards have been folded together

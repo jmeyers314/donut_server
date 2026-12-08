@@ -42,10 +42,13 @@ def prepare_command(physical_filter: str) -> dict:
 
 @pytest.fixture(autouse=True)
 def files_backend(monkeypatch):
-    """Pin the files backend: these tests describe the cache, not the backend,
-    and a developer shell with DONUT_SERVER_CALIB_BACKEND=butler exported would
-    otherwise silently retarget them at a repo."""
+    """Pin the files backends: these tests describe the cache, not the backends,
+    and a developer shell with DONUT_SERVER_CALIB_BACKEND=butler or
+    DONUT_SERVER_REFCAT_BACKEND=butler exported would otherwise silently
+    retarget them at a repo -- and the refcat one would change the shard level,
+    which is part of the composite key these tests assert on."""
     monkeypatch.setenv("DONUT_SERVER_CALIB_BACKEND", "files")
+    monkeypatch.setenv("DONUT_SERVER_REFCAT_BACKEND", "files")
 
 
 @pytest.fixture(autouse=True)
