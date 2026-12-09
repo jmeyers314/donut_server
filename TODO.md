@@ -105,10 +105,30 @@ Scratch list, arbitrary order.
       shard level is discovered from the dataset type rather than configured,
       which is what makes the item above a one-variable experiment.
 
+- [ ] **Say which paths replay substitution covers** — the `EMUIMAGE` marker
+      gates substitution inside `replay.substituted_headers`, which only the
+      DAQ-directory paths reach: `/prepare` via `coordinator.resolve_exposure`,
+      and the file-based `/ingest` via `run_ingest`. `/push` never consults
+      `replay` at all — `run_push` rebuilds exposures from the producer's
+      encoded meta blobs, and the producer reads the assembled `raw/` tree via
+      `client.resolve_from_files`, where there is no marker to read.
+
+      Defensible as it stands: the two trees are different formats and only the
+      DAQ one carries the emulator's breadcrumb. The problem is that nothing
+      says so. `replay.py` presents the marker as *the* switch without naming
+      which paths it switches, so "production goes through replay" is true of
+      two entry points and false of the third. Write the scope down, and decide
+      whether a `/push` of replayed pixels should be rejected rather than
+      silently left unsubstituted.
+
+      Interacts with the butler-only item above, which deletes `raw/` and
+      `resolve_from_files` — the push producer path is what makes this
+      asymmetric in the first place.
+
 - [ ] **Numpy docstrings throughout** — one file at a time, deliberately, so
       each pass doubles as a review of the file it touches. Done: `protocol.py`
       (`0b4892f`), `exposure_codec.py` (`36e838f`), `daq.py`,
-      `clamp_threads.py`, and `tmpfs.py`.
+      `clamp_threads.py`, `tmpfs.py`, and `replay.py`.
 
       The review half keeps paying: `daq.py` turned up a slot check that could
       never fire, a comment claiming a `BufferError` guard that does not
@@ -124,8 +144,9 @@ Scratch list, arbitrary order.
 
       Fully compliant so far — license, `ruff check`, `ruff format`, `mypy`:
       `protocol.py`, `exposure_codec.py`, `daq.py`, `clamp_threads.py`,
-      `tmpfs.py`, `endpoint.py`, `imgtypes.py`, and `test_protocol.py`,
-      `test_exposure_codec.py`, `test_daq.py`, `test_tmpfs.py`.
+      `tmpfs.py`, `endpoint.py`, `imgtypes.py`, `replay.py`, and
+      `test_protocol.py`, `test_exposure_codec.py`, `test_daq.py`,
+      `test_tmpfs.py`, `test_replay.py`.
 
       Three gotchas. The hook's `mypy` runs in its own virtualenv, so afw and
       numpy become `Any` and it is the weaker check — run the environment's

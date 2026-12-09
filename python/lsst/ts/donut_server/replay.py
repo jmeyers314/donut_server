@@ -1,57 +1,81 @@
-"""Resolving one exposure directory, with BTS replay metadata substituted.
+# This file is part of donut_server.
+#
+# Developed for the Vera C. Rubin Observatory Telescope and Site Systems.
+# This product includes software developed by the LSST Project
+# (https://www.lsst.org).
+# See the COPYRIGHT file at the top-level directory of this distribution
+# for details of code ownership.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+"""Resolving one exposure directory, potentially with BTS replay metadata
+substituted.
 
 A BTS replay reproduces an original exposure's *pixels* but not its metadata:
 the files carry whatever pointing, filter and epoch BTS was configured with,
-which is not the sky those donuts were taken under. The service cannot detect
-that on its own -- every cross-check downstream tests consistency rather than
-truth, so an unsubstituted replay comes back `DONE` with a plausible-looking
-fit. So the original headers are read from a second tree and swapped in.
+which is not the sky those donuts were taken under.
 
-The emulator leaves a breadcrumb naming what it replayed:
+The emulator leaves a breadcrumb naming what it replayed, however:
 
     "OBSID"    : "MC_O_20261022_000001",     # what BTS wrote
     "EMUIMAGE" : "MC_O_20250530_000395",     # what it replayed
 
-so the lookup is a path join under `DONUT_SERVER_REPLAY_DIR`. It is read from
-all 8 sensors and cross-checked rather than trusted from one, because a
-directory holding two different replays is otherwise completely silent.
+The EMUIMAGE card should name a directory under DONUT_SERVER_REPLAY_DIR. It is
+read from all 8 of the exposure's own sensors and cross-checked rather than
+trusted from one.
 
-**The marker is the switch, not the variable.** The keyword is absent entirely
-on real camera files, so its presence is a reliable statement that these pixels
-are a replay, and that is what substitution is gated on:
+**That marker (the presence of the EMUIMAGE card) is the switch, not the
+environment variable.** The card is absent entirely on real camera files, so
+its presence is a reliable statement that these pixels are a replay.
 
 - marker present, `DONUT_SERVER_REPLAY_DIR` set -- substitute;
 - marker present, variable unset -- hard error. These are replayed pixels and
-  there is nowhere to read the original's headers from, so the only
-  alternative is to submit them under BTS's pointing, which is the silent
-  wrong answer above;
+  there is nowhere to read the original's headers from;
 - marker absent -- no substitution, and the variable does not matter.
 
-That last case is what lets the variable be part of a standing test-stand
-setup: production is the marker-absent path whether or not some tree is
-configured, so the two deployments need not differ in anything but their data.
+The shape of one call, with production's exit marked:
 
-Its own module because the substitution has to be describable on its own
-terms: it rewrites what an exposure claims to be, and the two rules that keep
-that safe belong next to each other rather than inside the assembly path that
-obeys them (see `daq`'s module docstring):
+    resolve(directory)
+    |-- substituted_headers(directory)
+    |   |-- read_live_headers(daq.sw_paths(directory))  -> live map
+    |   |-- read_emuimage_card(live)                    -> OBSID or None
+    |   |       None ------------------> return None  <- production
+    |   |-- os.environ[REPLAY_DIR_VAR]                  -> error if unset
+    |   |-- replay_headers(replay_dir, exposure)        -> substitute map
+    |   `-- substitution_report(live, substituted)      -> report(line)
+    |       `-- _card(header, key)
+    `-- daq.resolve_exposure_dir(override_headers=<map or None>)
 
-- the map is keyed by **detector name**, and the name is read from the *live*
-  file, so a substituted header never decides which detector we are looking at;
+Everything passed between these is the same shape: {detector name: primary
+header}, keyed off each header's own `RAFTBAY`/`CCDSLOT` rather than off any
+filename. Identity is never substituted, which helps keep the rewrite safe:
+
+- the lookup key is read from the *live* file -- `daq.resolve_exposure_dir`
+  takes the detector name off the header on disk and only then asks for a
+  substitute -- so a substituted header never decides which detector we are
+  looking at;
 - `detector_num` likewise comes from the live header, because it indexes
   cameraGeom for the amp layout the pixels are in.
 """
+
 from __future__ import annotations
 
 import os
-from typing import Any
+from collections import defaultdict
+from typing import Any, Callable
 
-from lsst.ts.donut_server import daq
-
-# The sensor the substitution report is drawn from. One sensor's cards stand
-# for the exposure's -- `resolve_exposure_dir` refuses a directory whose
-# sensors disagree -- and a report over all 8 would be eight copies of one.
-REPORT_SENSOR = "R00_SW0"
+from lsst.ts.donut_server import client, daq
 
 # The emulator's record of which original exposure it replayed. Absent on real
 # camera files, which is what makes its presence the switch for substitution.
@@ -60,22 +84,14 @@ EMUIMAGE_CARD = "EMUIMAGE"
 REPLAY_DIR_VAR = "DONUT_SERVER_REPLAY_DIR"
 
 
-def read_emuimage(headers: dict) -> str | None:
+def read_emuimage_card(headers: dict) -> str | None:
     """The replayed exposure's OBSID, or `None` if these are not replays.
 
-    Read from all 8 sensors and cross-checked rather than trusted from one. A
-    directory holding files from two different replays is otherwise completely
-    silent: the substitution would succeed, every downstream cross-check would
-    pass, and the answer would be a fit of one exposure's donuts against
-    another's calibs.
+    Read from all 8 sensors and cross-checked rather than trusted from one.
 
     Absent on *every* sensor is the real-camera answer -- the keyword is
     written only by the emulator -- and returns `None`, which is what gates
-    substitution off. Absent on only some is a hard error: one directory
-    cannot be both, so it is either a mix of replayed and real files or a
-    replay whose marker was not written everywhere, and neither can be
-    resolved by guessing. A blank value counts as absent, being the plausible
-    shape of a keyword the emulator declared but never filled.
+    substitution off.
 
     Parameters
     ----------
@@ -93,17 +109,19 @@ def read_emuimage(headers: dict) -> str | None:
         If only some sensors carry a marker, or if they disagree.
     """
     missing = []
-    values: dict[str, list[str]] = {}
+    # Which detectors carried each distinct value, so the errors below can
+    # name them rather than only count them.
+    values: defaultdict[str, list[str]] = defaultdict(list)
     for name in sorted(headers):
         try:
             raw = headers[name][EMUIMAGE_CARD]
-        except Exception:
+        except KeyError:
             raw = None
         value = str(raw).strip() if raw is not None else ""
         if not value:
             missing.append(name)
         else:
-            values.setdefault(value, []).append(name)
+            values[value].append(name)
 
     if not values:
         # Real camera data: no marker anywhere, so nothing to substitute.
@@ -118,9 +136,7 @@ def read_emuimage(headers: dict) -> str | None:
             f"or the emulator did not write the marker on every sensor."
         )
     if len(values) != 1:
-        detail = "; ".join(
-            f"{value!r} on {sorted(dets)}" for value, dets in sorted(values.items())
-        )
+        detail = "; ".join(f"{value!r} on {sorted(dets)}" for value, dets in sorted(values.items()))
         raise RuntimeError(
             f"the 8 sensors disagree about {EMUIMAGE_CARD}, so this directory "
             f"holds more than one replayed exposure: {detail}"
@@ -130,9 +146,31 @@ def read_emuimage(headers: dict) -> str | None:
     return exposure
 
 
-def replay_headers(replay_dir: str, exposure: str) -> dict:
+def replay_headers(replay_dir: str, exposure: str) -> dict[str, Any]:
     """{detector name: primary header} for one exposure in the replay tree.
 
+    Parameters
+    ----------
+    replay_dir : str
+        The tree of original exposures, as `DONUT_SERVER_REPLAY_DIR` names it.
+    exposure : str
+        OBSID of the original, as the `EMUIMAGE` card names it. Joined onto
+        `replay_dir` as a directory name.
+
+    Returns
+    -------
+    dict
+        {detector name: primary header}, one entry per corner sensor.
+
+    Raises
+    ------
+    RuntimeError
+        If `exposure` names no directory under `replay_dir`, if two files
+        claim the same detector, or if there are not `daq.EXPECTED_SENSORS`
+        of them.
+
+    Notes
+    -----
     Keyed by detector name read from each replay header, which is how
     `daq.resolve_exposure_dir` matches a substitute to a live file -- never by
     filename, since the two trees need not name files the same way.
@@ -161,13 +199,28 @@ def replay_headers(replay_dir: str, exposure: str) -> dict:
     return headers
 
 
-def read_live_headers(paths: list[str]) -> dict:
+def read_live_headers(paths: list[str]) -> dict[str, Any]:
     """{detector name: primary header} for the exposure's own files.
 
+    Parameters
+    ----------
+    paths : list of str
+        The exposure's corner-sensor files, as `daq.sw_paths` returns them.
+
+    Returns
+    -------
+    dict
+        {detector name: primary header}, one entry per path.
+
+    Raises
+    ------
+    RuntimeError
+        If two files claim to be the same detector.
+
+    Notes
+    -----
     Keyed by the header's own `RAFTBAY`/`CCDSLOT` rather than by filename, the
-    same way `replay_headers` keys the substitutes -- which is what lets the two
-    maps be matched detector-wise in `daq.resolve_exposure_dir` without either
-    tree's naming mattering.
+    same way `replay_headers` keys the substitutes.
     """
     headers = {}
     for path in paths:
@@ -179,8 +232,29 @@ def read_live_headers(paths: list[str]) -> dict:
     return headers
 
 
-def _card(header, key, default="<absent>"):
-    """One header card, for the live-vs-substituted report. Never raises."""
+def _card(header: Any, key: str, default: str = "<absent>") -> Any:
+    """One header card, for the live-vs-substituted report. Never raises.
+
+    Parameters
+    ----------
+    header : PropertyList or dict
+        Any mapping of cards.
+    key : str
+        The card to read.
+    default : str, optional
+        Returned for a card that is absent or `None`.
+
+    Returns
+    -------
+    object
+        The card's value, or `default`.
+
+    Notes
+    -----
+    Broad in what it catches, unlike `read_emuimage_card`: this one only
+    formats a report, so failing to render a line beats raising from the one
+    piece of code whose job is to make a substitution reviewable.
+    """
     try:
         value = header[key]
     except Exception:
@@ -188,12 +262,25 @@ def _card(header, key, default="<absent>"):
     return default if value is None else value
 
 
-def substitution_report(live, substituted) -> list[str]:
-    """Live vs substituted values for the cards that change the answer, as lines.
+def substitution_report(live: Any, substituted: Any) -> list[str]:
+    """Live vs substituted values for the cards that change the answer.
 
+    Parameters
+    ----------
+    live : PropertyList or dict
+        One sensor's header as it is on disk.
+    substituted : PropertyList or dict
+        That same sensor's header from the replay tree.
+
+    Returns
+    -------
+    list of str
+        Report lines, in the order they should be emitted.
+
+    Notes
+    -----
     These are what a wrong substitution corrupts: the filter picks the flat,
-    RA/DEC picks the refcat shards, DATE-BEG picks the calibs, and FOCUSZ is the
-    defocus the fit is solving against.
+    RA/DEC picks the refcat shards, and DATE-BEG picks the calibs.
 
     This report is not a nicety. A replay matched to the wrong exposure still
     produces a DONE job whose summary looks reasonable -- the cross-checks
@@ -205,9 +292,10 @@ def substitution_report(live, substituted) -> list[str]:
 
     `EMUIMAGE` is reported on its own line above the table, against the
     substituted OBSID, because it does not belong in a live-vs-substituted
-    column: the *original* has no EMUIMAGE -- only replays do -- so pairing them
-    would show every correct substitution as a change to `<absent>`. What is
-    worth checking is that the marker and the exposure actually loaded agree.
+    column: the *original* has no EMUIMAGE -- only replays do -- so pairing
+    them would show every correct substitution as a change to `<absent>`. What
+    is worth checking is that the marker and the exposure actually loaded
+    agree.
     """
     marker = _card(live, EMUIMAGE_CARD)
     loaded = _card(substituted, "OBSID")
@@ -215,14 +303,14 @@ def substitution_report(live, substituted) -> list[str]:
 
     lines = [f"replay: {EMUIMAGE_CARD} {marker} -> loaded {loaded}{agree}"]
     lines.append("replay metadata substitution (live -> substituted):")
-    for key in ("OBSID", "FILTER", "RA", "DEC", "DATE-BEG", "FOCUSZ"):
+    for key in ("OBSID", "FILTER", "RA", "DEC", "DATE-BEG"):
         before, after = _card(live, key), _card(substituted, key)
         flag = "" if before == after else "   *"
         lines.append(f"    {key:9s} {before!s:34s} -> {after!s}{flag}")
     return lines
 
 
-def substituted_headers(directory: str, report=None) -> dict[str, Any] | None:
+def substituted_headers(directory: str, report: Callable[[str], None] | None = None) -> dict[str, Any] | None:
     """Substitute headers for `directory`, or None if it is not a replay.
 
     `None` means "no substitution" and is the real-camera path: these files
@@ -262,7 +350,7 @@ def substituted_headers(directory: str, report=None) -> dict[str, Any] | None:
     the read.
     """
     live = read_live_headers(daq.sw_paths(directory))
-    exposure = read_emuimage(live)
+    exposure = read_emuimage_card(live)
     if exposure is None:
         return None
 
@@ -276,28 +364,45 @@ def substituted_headers(directory: str, report=None) -> dict[str, Any] | None:
             f"downstream check can detect."
         )
     if not os.path.isdir(replay_dir):
-        raise RuntimeError(
-            f"{REPLAY_DIR_VAR} is {replay_dir!r}, which is not a directory"
-        )
+        raise RuntimeError(f"{REPLAY_DIR_VAR} is {replay_dir!r}, which is not a directory")
     if report is not None:
         report(f"replay: {EMUIMAGE_CARD} names original exposure {exposure}")
 
     headers = replay_headers(replay_dir, exposure)
     if report is not None:
-        # Reported off one sensor, whose cards are the ones quoted in the
-        # module docstring.
-        for line in substitution_report(
-            live.get(REPORT_SENSOR, {}), headers[REPORT_SENSOR]
-        ):
+        # Drawn off one sensor rather than all 8: `resolve_exposure_dir`
+        # refuses a directory whose sensors disagree, so one sensor's cards
+        # stand for the exposure's, and a report over all 8 would be eight
+        # copies of one. Required of the replay tree; tolerated as absent on
+        # the live side, where it costs the report a column and nothing else.
+        REPORT_SENSOR = "R00_SW0"
+        for line in substitution_report(live.get(REPORT_SENSOR, {}), headers[REPORT_SENSOR]):
             report(line)
     return headers
 
 
-def resolve(directory: str, report=None):
-    """`(RawSource, imgtype)` for `directory`, with replay metadata substituted.
+def resolve(directory: str, report: Callable[[str], None] | None = None) -> tuple[client.RawSource, str]:
+    """`(RawSource, imgtype)` for `directory`, replay metadata substituted.
 
-    Reads no pixels: everything needed is in the primary headers, which is what
-    keeps `/prepare` off the pixel path.
+    Parameters
+    ----------
+    directory : str
+        The exposure directory, holding one DAQ file per corner sensor.
+    report : callable, optional
+        Called once per line of human-readable report, as
+        `substituted_headers` documents.
+
+    Returns
+    -------
+    source : client.RawSource
+        Raw handles + meta for the exposure, substituted if it is a replay.
+    image_type : str
+        The exposure's `IMGTYPE`, lowercased by the translator.
+
+    Notes
+    -----
+    Reads no pixels: everything needed is in the primary headers, which is
+    what keeps `/prepare` off the pixel path.
     """
     return daq.resolve_exposure_dir(
         directory,
