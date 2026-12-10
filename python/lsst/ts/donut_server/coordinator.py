@@ -1,14 +1,14 @@
 """The long-lived engine that runs the real wavefront pipeline.
 
 Holds `_PREPARED_CACHE`, a small LRU of `PreparedEntry` bundles -- each one a
-task plus a resharded refcat, under one composite key (the `-c`/`-C` override
-list, the physical_filter, and the refcat's level-5 shard-id set). Bundled per
-entry, rather than the independent singleton globals this replaced, because a second
-`/prepare` before any `/push` must not silently retarget a `job_id` that is
-still waiting to be pushed: a `job_id`'s `prepared_key` names the exact entry
-that was live when it was prepared, and `push` reactivates that entry --
-reloading it if it was since evicted -- rather than running whatever the *most
-recent* prepare happened to load.
+task plus its pointing's refcat shards, under one composite key (the `-c`/`-C`
+override list, the physical_filter, and the refcat's htm7 shard-id set).
+Bundled per entry, rather than the independent singleton globals this replaced,
+because a second `/prepare` before any `/push` must not silently retarget a
+`job_id` that is still waiting to be pushed: a `job_id`'s `prepared_key` names
+the exact entry that was live when it was prepared, and `push` reactivates that
+entry -- reloading it if it was since evicted -- rather than running whatever
+the *most recent* prepare happened to load.
 
 Calibs are cached separately, and in two halves: `_FILTER_CALIB_CACHE` for the
 flats and intrinsic Zernikes, and `_DETECTOR_CALIB_CACHE` -- one slot -- for the
@@ -26,12 +26,10 @@ The calibs are resolved from the input repo by `butler_inputs.py`, the way
 resolved to, so a recertification that changes which datasets a filter resolves
 to invalidates the right half by itself.
 
-The reference catalog has backends of its own, in `refcat_store.py`:
-`<htmid>.fits` files under `DONUT_SERVER_REFCAT_DIR` (the default) or a butler
-collection named by `DONUT_SERVER_REFCAT_COLLECTION`. Nothing here
-depends on which, or on the HTM level the shards arrive at -- the store hands out
-level-7 catalogs either way, and the only place the level is visible is the
-push-time coverage check, which asks the store what level its ids are.
+The reference catalog comes from the same repo and search path, through
+`refcat_store.py`, as whatever dataset type the task config's
+`connections.refCat` names: the server's default is set in `build_task`, and a
+request's own override wins, as it would in a pipeline YAML.
 
 Per job, `run_job` hands one `ExposureF` per sensor to a hand-built in-memory
 Butler and calls the real `DonutBlitzCornerTask.runQuantum()`. Where those
@@ -186,8 +184,9 @@ _DEFERRED: dict[str, Any] = {}
 _UNIVERSE: Any = None
 
 # How many distinct (task, refcat) bundles to keep warm at once. Bounded rather
-# than unbounded because a resharded refcat set is a few hundred MB -- sized to
-# "a couple of configs in flight", not measured against a real workload yet.
+# than unbounded because a pointing's refcat shards are tens of MB, ~130 MB on
+# the densest field the production bench saw (731k rows) -- sized to "a couple
+# of configs in flight", not measured against a real workload yet.
 PREPARED_CACHE_CAP = 3
 
 # How many filters' calibs to keep warm. A filter change is rare, so two keeps
@@ -285,7 +284,7 @@ _ACTIVE_KEY: PrepareKey | None = None
 # just read _CALIB_STORE / _REFCAT_STORE / _TASK. Kept in sync by
 # _activate_entry, the single place that switches which entry is "live".
 _CALIB_STORE: dict[str, Any] = {}
-_REFCAT_STORE = refcat_store.RefCatStore()
+_REFCAT_STORE = refcat_store.RefCatStore(butler_inputs.DEFAULT_REFCAT)
 _TASK: Any = None
 _TASK_DUMP: str = ""
 
@@ -466,6 +465,12 @@ def build_task(spec: list[dict] | None) -> tuple[Any, str]:
     # payload either way (see the field's own docstring), so the only real cost
     # is the deferred parquet -- which is what the plot flights read.
     config.doSelectionOutput = True
+    # Also a change of default, for the same reason the selection one is: which
+    # reference catalog the input repo should serve is this service's choice,
+    # made the way a pipeline YAML makes it, and a request's `-c
+    # connections.refCat=...` still wins. See butler_inputs.DEFAULT_REFCAT for
+    # why not the task's own default.
+    config.connections.refCat = butler_inputs.DEFAULT_REFCAT
     apply_overrides(config, spec)
     _check_connections(config)
     _check_timeouts(config)
@@ -678,7 +683,16 @@ def _build_entry(key: "PrepareKey", command: dict) -> tuple["PreparedEntry", dic
     # the write itself happens after the push reply, where a raise reaches nobody.
     os.makedirs(stamp_dir(), exist_ok=True)
 
-    store = refcat_store.RefCatStore()
+    # Whatever the task's own config names, so a request's override is read
+    # from the repo as well as wired into the quantum. The server's default
+    # passed this at startup, so a failure here is that override's, which is
+    # operator error and a 400.
+    dataset_type = task.config.connections.refCat
+    try:
+        butler_inputs.check_refcat(dataset_type)
+    except ConfigError as exc:
+        raise ConfigOverrideError(f"connections.refCat: {exc}") from exc
+    store = refcat_store.RefCatStore(dataset_type)
     refcat_timing = store.ensure(command["boresight_ra"], command["boresight_dec"])
 
     entry = PreparedEntry(key=key, task=task, task_dump=task_dump, refcat_store=store)
@@ -1060,17 +1074,11 @@ def build_quantum_context(
     # Exact coverage check rather than an angular tolerance on the boresight: a
     # prepare/push pointing mismatch would otherwise degrade astrometry silently
     # instead of failing, the same failure mode the filter cross-check guards.
-    # The store's own level, not the configured backend's: the two agree unless
-    # the environment changed under a running server, and in that case the set
-    # that was actually loaded is the only one worth comparing against.
-    level = _REFCAT_STORE.level
-    uncovered = _REFCAT_STORE.uncovered(
-        refcat_store.shard_ids_for_exposures(exposures, level=level)
-    )
+    uncovered = _REFCAT_STORE.uncovered(refcat_store.shard_ids_for_exposures(exposures))
     if uncovered:
         raise RuntimeError(
             f"refcat shards loaded at prepare do not cover these raws: missing "
-            f"level-{level} shard(s) {sorted(uncovered)}. The "
+            f"{refcat_store.LOAD_DIMENSION} shard(s) {sorted(uncovered)}. The "
             "boresight given to prepare does not match the raws."
         )
 
@@ -1341,7 +1349,7 @@ def run_job(job_id: str, exposures: dict, num_workers: int | None = None) -> dic
     # so comparing it only checks a projection of the key. Two filters sharing a
     # band would pass that check while paired with the wrong flat -- the exact
     # failure this guard exists to catch. This compares the literal string that
-    # selected the flat files.
+    # selected the flats.
     physical_filter = next(iter(exposures.values())).getFilter().physicalLabel
     prepared_filter = _CALIB_STORE.get("physical_filter")
     if prepared_filter != physical_filter:
@@ -1433,32 +1441,6 @@ def run_job(job_id: str, exposures: dict, num_workers: int | None = None) -> dic
             "coordinator_total_s": time.perf_counter() - t_total,
         },
     }
-
-
-def check_refcat_config() -> None:
-    """Fail now if the configured refcat backend could never serve a request.
-
-    The refcat counterpart of `butler_inputs.check`, and called from the same
-    place for the same reasons -- see coordinator_main. Everything it catches
-    presents identically without it: a mistyped directory or collection leaves
-    both flights up and /health ready while every /prepare 500s.
-
-    One thing it does beyond catching typos: under the butler backend it resolves
-    the dataset type, which is where the shard level comes from. That makes a
-    collection whose shards are finer than the refCat connection fatal at startup
-    rather than at the first push, and it warms the memo so no /prepare pays for
-    the lookup.
-
-    Every failure is retagged as ConfigError, which the front-end already
-    treats as a non-retryable bring-up failure; refcat_store raises plain
-    RuntimeErrors because it is imported by code that has no view of what a
-    startup failure means.
-    """
-    try:
-        backend = refcat_store.refcat_backend()
-        backend.check()
-    except RuntimeError as exc:
-        raise ConfigError(str(exc)) from exc
 
 
 def configure_logging() -> str:
@@ -1840,12 +1822,11 @@ def coordinator_main(conn, shm_name: str) -> None:
     # ready to serve": a bad repo caught here never reaches the state where both
     # flights are up and /health reports ready while every /prepare 500s, which
     # is how a mistyped -b used to present. And here rather than in
-    # the front-end, because the checks need daf_butler and the front-end
+    # the front-end, because the check needs daf_butler and the front-end
     # imports no part of the stack; donutServer.py checks everything it can
     # without it.
     try:
         butler_inputs.check()
-        check_refcat_config()
     except ConfigError as exc:
         conn.send({"ok": False, "event": "fatal", "error": str(exc)})
         # Explicit, rather than returning and letting the finally below run: the

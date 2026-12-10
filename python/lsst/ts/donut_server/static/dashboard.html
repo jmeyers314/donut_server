@@ -1042,11 +1042,11 @@ function renderDetail() {
     if (p.refcat) {
       const r = p.refcat;
       const parts = [(r.reused ? "reused" : "loaded") + " " + fmt.secs(r.elapsed_s)];
-      if (r.n_level7_shards) {
-        // Named by level rather than "files": the source is a butler dataset on
-        // that backend, and at level 7 it is the same shard either way.
-        parts.push(r.n_level7_shards + " shards from " + r.n_source_shards +
-                   " htm" + r.source_level);
+      if (r.n_shards) {
+        // How many of them this pointing had to read, when the shared shard
+        // cache already held the rest.
+        const read = r.n_shards_reused ? " (" + r.n_shards_loaded + " read)" : "";
+        parts.push(r.n_shards + " htm7 shards" + read);
       }
       if (r.n_rows) parts.push(r.n_rows.toLocaleString() + " rows");
       bits.push("refcat " + parts.join(", "));

@@ -176,7 +176,7 @@ def coordinator_health(host: str, token: str, flight: int | None) -> dict | None
 
     Sampled once the result is in, so it is the coordinator's resident size
     with that exposure's refcat and calibs held -- the number that moves when a
-    backend keeps more rows. The pid is what shows a coordinator was respawned
+    pointing holds more rows. The pid is what shows a coordinator was respawned
     mid-sequence, which empties its caches and so invalidates any timing taken
     across the restart. `rss_bytes` is None on a platform without /proc.
 

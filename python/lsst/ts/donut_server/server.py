@@ -689,7 +689,7 @@ class Coord:
                     # backoff loop would only delay the report by ~7 s and then
                     # land in DEGRADED, which looks like a crash loop rather
                     # than a typo. Report it and take the server down.
-                    reason = msg.get("error", "calib configuration is unusable")
+                    reason = msg.get("error", "input configuration is unusable")
                     self._fatal_reason = reason
                     self._degraded_reason = reason
                     self._state = CoordState.DEGRADED
@@ -1785,7 +1785,7 @@ def _redact_primed_args(args: Optional[dict]) -> Optional[dict]:
 async def prepare(body: dict):
     # The boresight is required: it is what lets the coordinator pre-load
     # reference catalog shards for the pointing before any pixels exist,
-    # keeping ~450 ms of shard resharding off the push critical path.
+    # keeping the shard reads off the push critical path.
     boresight_ra = _required_float(body, "boresight_ra")
     boresight_dec = _required_float(body, "boresight_dec")
     overrides = _parse_overrides(body)

@@ -1,4 +1,4 @@
-"""The input repo: where the calibs come from.
+"""The input repo: where the calibs and the reference catalog come from.
 
 One repo and one ordered search path, as `pipetask run -b <repo> -i
 <collections>` sees them, and resolution offloaded to the butler so it matches
@@ -6,18 +6,18 @@ what that would have resolved for the same exposure. Everything here that
 touches the repo opens a Butler and closes it again before returning; see
 `open_butler` for why nothing butler-shaped may outlive a call.
 
-Imported only by `coordinator.py` -- the FastAPI process must import no LSST
-code. Importing it reads no environment and opens nothing, so the data-free
-tests can import the coordinator without a repo.
+Imported only by `coordinator.py` and `refcat_store.py` -- the FastAPI process
+must import no LSST code. Importing it reads no environment and opens nothing,
+so the data-free tests can import the coordinator without a repo.
 """
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, NamedTuple
 
-from lsst.daf.butler import Butler, DatasetRef, Timespan
+from lsst.daf.butler import Butler, DatasetRef, MissingDatasetTypeError, Timespan
 
 # The in-memory dataIds the coordinator builds use this too, so what is
 # resolved here and what the task is handed cannot name different instruments.
@@ -48,6 +48,21 @@ CORNER_DETECTORS = tuple(CORNER_DETECTOR_NAMES)
 DETECTOR_TYPES = ("ptc", "linearizer", "crosstalk")
 FILTER_TYPES = ("flat", "intrinsicZernikes")
 OPTIONAL_TYPES = frozenset({"intrinsicZernikes"})
+
+# The level the reference catalog must be sharded at: the refCat connection's
+# declared dimension. Nothing reshards, so a catalog at any other level is
+# refused rather than handed to the loader.
+REFCAT_LEVEL = 7
+REFCAT_DIMENSION = f"htm{REFCAT_LEVEL}"
+
+# The server's default `connections.refCat`, which coordinator.build_task sets
+# as a change of default, the way a pipeline YAML would; a request's `-c` still
+# wins. The Monster trimmed to the rows and columns the task reads (g brighter
+# than 18, matching its magLimit), rather than the task's own default of
+# `the_monster_20250219`, which a repo built by scripts/export_blitz_repo.py
+# holds only for its visits' shards: that would pass every startup check and
+# then fail at prepare on the first new field.
+DEFAULT_REFCAT = "monster_20250219_aostrim_htm7"
 
 
 class ConfigError(RuntimeError):
@@ -140,12 +155,13 @@ def open_butler() -> Iterator[Any]:
 def check() -> None:
     """Fail now if the input repo could never serve a request.
 
-    Deliberately stops short of resolving a calib. That needs a physical_filter
-    and a time, which belong to an exposure and not to a server -- and a repo
-    that is missing one filter's flat is still a repo worth starting against.
-    What this catches is the class of error where no request could ever
-    succeed: an unopenable repo (the mistyped path), and a search path that
-    flattens to nothing.
+    Deliberately stops short of resolving a calib or reading a shard. Those
+    need a physical_filter, a time and a pointing, which belong to an exposure
+    and not to a server -- and a repo that is missing one filter's flat is
+    still a repo worth starting against. What this catches is the class of
+    error where no request could ever succeed: an unopenable repo (the mistyped
+    path), a search path that flattens to nothing, and a default reference
+    catalog that is not a usable one or that nothing in the search path holds.
 
     Raises only ConfigError.
     """
@@ -153,7 +169,7 @@ def check() -> None:
         collections = input_collections()
         try:
             # Raises its own message naming the repo when the chain is empty.
-            _flatten_collections(butler, collections)
+            flat = _flatten_collections(butler, collections)
         except ConfigError:
             raise
         except Exception as exc:
@@ -161,6 +177,121 @@ def check() -> None:
                 f"DONUT_SERVER_INPUT_COLLECTIONS {collections!r} cannot be "
                 f"resolved in {input_butler()!r}: {exc}"
             ) from exc
+
+        _check_refcat_definition(butler, DEFAULT_REFCAT)
+        # From the collection summaries, which is cheap (measured 0.05 s over
+        # the 197 collections of USDF's LSSTCam/defaults) and reads no shard.
+        holders = [
+            info.name
+            for info in butler.collections.query_info(
+                flat, include_summary=True, summary_datasets=[DEFAULT_REFCAT]
+            )
+            if DEFAULT_REFCAT in (info.dataset_types or ())
+        ]
+        if not holders:
+            raise ConfigError(
+                f"no collection in DONUT_SERVER_INPUT_COLLECTIONS {collections!r} "
+                f"holds the reference catalog {DEFAULT_REFCAT!r}; add the "
+                "collection that does to -i (see README)."
+            )
+    _CHECKED_REFCATS.add((input_butler(), DEFAULT_REFCAT))
+
+
+# (repo, dataset type) pairs check_refcat has accepted. A dataset type's
+# definition is a repo-wide fact that cannot change under a running process,
+# and asking costs a Butler, so this is asked once per name rather than per
+# prepare. The tests clear it.
+_CHECKED_REFCATS: set[tuple[str, str]] = set()
+
+
+def check_refcat(dataset_type: str) -> None:
+    """Refuse a reference catalog the loader cannot be handed: ConfigError.
+
+    For a request's own `connections.refCat`, checked at its first prepare; the
+    server's default was checked by `check`. Whether the search path holds the
+    catalog is not asked here: for the default `check` asked it, and for any
+    other name a miss is what `load_shards` reports.
+    """
+    key = (input_butler(), dataset_type)
+    if key in _CHECKED_REFCATS:
+        return
+    with open_butler() as butler:
+        _check_refcat_definition(butler, dataset_type)
+    _CHECKED_REFCATS.add(key)
+
+
+def _check_refcat_definition(butler: Any, dataset_type: str) -> None:
+    """Registered, sharded at REFCAT_LEVEL alone, and an afw SimpleCatalog."""
+    try:
+        definition = butler.get_dataset_type(dataset_type)
+    except MissingDatasetTypeError as exc:
+        raise ConfigError(
+            f"reference catalog {dataset_type!r} is not a dataset type in "
+            f"{input_butler()!r}: {exc}"
+        ) from exc
+    dimensions = tuple(definition.dimensions.names)
+    if dimensions != (REFCAT_DIMENSION,):
+        raise ConfigError(
+            f"reference catalog {dataset_type!r} has dimensions {dimensions}; it "
+            f"must be sharded on {REFCAT_DIMENSION} alone, the refCat "
+            "connection's dimension, since nothing here reshards."
+        )
+    if definition.storageClass_name != "SimpleCatalog":
+        raise ConfigError(
+            f"reference catalog {dataset_type!r} has storage class "
+            f"{definition.storageClass_name!r}, not SimpleCatalog; this is not an "
+            "afw reference catalog."
+        )
+
+
+def load_shards(dataset_type: str, shard_ids: Sequence[int]) -> Iterator[tuple[int, Any]]:
+    """`(shard id, SimpleCatalog)` for each id, in order, one `get` at a time.
+
+    Refs are resolved in **one** bulk query rather than a `find_dataset` per
+    shard. That is not a micro-optimization: per-dataId resolution measured
+    50 ms each in registry round trips, 5.6 s against 0.28 s for a 112-shard
+    set, and a level-7 pointing is ~64 shards. Through the whole search path
+    rather than one collection it costs no more: the registry skips the
+    collections whose summaries lack the dataset type.
+
+    Every id is resolved before the first `get`, so a catalog missing some of
+    them fails having read nothing. A generator, so its Butler lives exactly as
+    long as the loop that drains it, inside one /prepare and well before any
+    fork -- and a caller that may stop early should close it, which closes the
+    Butler too.
+    """
+    if not shard_ids:
+        return
+    collections = input_collections()
+    with open_butler() as butler:
+        # explain=False: an id the catalog does not hold is reported by the
+        # miss below, which names the shards, rather than by the query raising
+        # a diagnostic about an empty result.
+        refs = {
+            ref.dataId[REFCAT_DIMENSION]: ref
+            for ref in butler.query_datasets(
+                dataset_type,
+                collections=collections,
+                where=f"{REFCAT_DIMENSION} IN ({','.join(str(int(i)) for i in shard_ids)})",
+                find_first=True,
+                limit=None,
+                explain=False,
+            )
+        }
+        missing = [shard_id for shard_id in shard_ids if shard_id not in refs]
+        if missing:
+            # A whole-sky catalog cannot miss a shard the geometry asked for,
+            # so this is a partial catalog or a search path that lacks it --
+            # not a bad pointing.
+            raise RuntimeError(
+                f"collections {collections!r} hold no {dataset_type} for "
+                f"{len(missing)} of {len(shard_ids)} {REFCAT_DIMENSION} shards "
+                f"(e.g. {missing[:3]}): either the catalog is partial, as one "
+                "exported by scripts/export_blitz_repo.py is, or its collection "
+                "is not in the search path."
+            )
+        for shard_id in shard_ids:
+            yield shard_id, butler.get(refs[shard_id])
 
 
 class CalibRef(NamedTuple):

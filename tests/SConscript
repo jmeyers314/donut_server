@@ -5,8 +5,8 @@ from lsst.sconsUtils import env, scripts
 
 # sconsUtils builds the test environment from an allowlist (state.py's
 # preserveVars), so these do not reach pytest on their own. Without them the
-# data-dependent refcat, codec and butler-backend tests skip rather than fail,
-# and `scons` reports success having never touched a shard.
+# data-dependent repo, codec and DAQ tests skip rather than fail, and `scons`
+# reports success having never touched a shard.
 #
 # DONUT_SERVER_STAMP_DIR is the exception and the reason to be careful here: it
 # has no skip guard, because it needs no data and _build_entry resolves it on
@@ -18,7 +18,6 @@ from lsst.sconsUtils import env, scripts
 # and a PostgreSQL registry its libpq login, so without them every test that
 # opens the input repo fails rather than skips.
 for var in (
-    "DONUT_SERVER_REFCAT_DIR",
     "DONUT_SERVER_RAW_DIR",
     "DONUT_SERVER_REPLAY_DIR",
     "DONUT_SERVER_STAMP_DIR",

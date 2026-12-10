@@ -1,9 +1,9 @@
 """The LRU cache of (task, calib, refcat) bundles that replaces the old
 per-resource singleton globals -- see HANDOFF_prepare_lru_cache.md.
 
-Needs a real input repo for the calibs and real refcat data, so it skips whole
-when DONUT_SERVER_INPUT_BUTLER / DONUT_SERVER_REFCAT_DIR are unset, the same
-convention test_refcat_store.py uses.
+Needs a real input repo, for the calibs and the reference catalog, so it skips
+whole when DONUT_SERVER_INPUT_BUTLER is unset, the same convention
+test_refcat_store.py uses.
 """
 import os
 
@@ -12,10 +12,9 @@ import pytest
 from lsst.ts.donut_server import coordinator
 
 REPO = os.environ.get("DONUT_SERVER_INPUT_BUTLER", "")
-REFCAT_DIR = os.environ.get("DONUT_SERVER_REFCAT_DIR", "")
-NO_DATA = f"needs DONUT_SERVER_INPUT_BUTLER and DONUT_SERVER_REFCAT_DIR, got {REPO!r}/{REFCAT_DIR!r}"
+NO_REPO = f"needs DONUT_SERVER_INPUT_BUTLER, got {REPO!r}"
 
-pytestmark = pytest.mark.skipif(not (REPO and REFCAT_DIR), reason=NO_DATA)
+pytestmark = pytest.mark.skipif(not REPO, reason=NO_REPO)
 
 # Same pointing throughout: what varies between commands below is the
 # physical_filter, which is enough to force a distinct calib_key (and hence a
@@ -38,15 +37,6 @@ def prepare_command(physical_filter: str) -> dict:
         "calib_time": CALIB_TIME,
         "config_overrides": [],
     }
-
-
-@pytest.fixture(autouse=True)
-def files_refcat(monkeypatch):
-    """Pin the files refcat: these tests describe the cache, not the refcat
-    backends, and a developer shell with DONUT_SERVER_REFCAT_BACKEND=butler
-    exported would otherwise change the shard level, which is part of the
-    composite key these tests assert on."""
-    monkeypatch.setenv("DONUT_SERVER_REFCAT_BACKEND", "files")
 
 
 @pytest.fixture(autouse=True)

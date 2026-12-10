@@ -60,7 +60,8 @@ def main() -> None:
         help="processes drawing diagnostic plots, off the Zernike path; 0 disables "
         "plotting entirely (default 1; DONUT_SERVER_NUM_PLOT_FLIGHTS)",
     )
-    # The input repo, which is required: calibs are resolved from it. Not
+    # The input repo, which is required: calibs and the reference catalog are
+    # resolved from it, through one search path. Not
     # `required=True`, since the variable may arrive through the environment
     # instead -- checked below, after the flags are written into it. The short
     # forms and `--input` are `pipetask run`'s (donutClient.py uses the same
@@ -69,32 +70,17 @@ def main() -> None:
         "-b",
         "--input-butler",
         metavar="REPO",
-        help="butler repo root or alias to resolve calibs from, valid for the "
-        "exposure's time; required (DONUT_SERVER_INPUT_BUTLER)",
+        help="butler repo root or alias to resolve calibs (valid for the "
+        "exposure's time) and the reference catalog from; required "
+        "(DONUT_SERVER_INPUT_BUTLER)",
     )
     parser.add_argument(
         "-i",
         "--input",
         metavar="COLLECTIONS",
-        help="comma-separated collections to resolve calibs from, highest priority "
-        "first (default LSSTCam/defaults; DONUT_SERVER_INPUT_COLLECTIONS)",
-    )
-    # Naming a collection is what selects the butler refcat backend: it is the
-    # only thing that backend needs that the files one cannot use. There is
-    # deliberately no level flag: the shard level is a property of the
-    # collection's dataset type and is read off it, so htm5/htm6/htm7 differ by
-    # this one argument.
-    parser.add_argument(
-        "--refcat-collection",
-        help="comma-separated collections to read reference catalog shards from; "
-        "without this they are read from the <htmid>.fits tree under "
-        "DONUT_SERVER_REFCAT_DIR (DONUT_SERVER_REFCAT_COLLECTION)",
-    )
-    parser.add_argument(
-        "--refcat-repo",
-        help="butler repo root or alias holding the reference catalog, when it is "
-        "not the one calibs come from; only meaningful with --refcat-collection "
-        "(default --input-butler; DONUT_SERVER_REFCAT_REPO)",
+        help="comma-separated collections to resolve calibs and the reference "
+        "catalog from, highest priority first (default LSSTCam/defaults; "
+        "DONUT_SERVER_INPUT_COLLECTIONS)",
     )
     # Default-on, with a flag to get the raw log back. One open dashboard is
     # ~2.5 access lines a second, which buries the one line a push emits -- and
@@ -121,14 +107,12 @@ def main() -> None:
         (args.num_plot_flights, "DONUT_SERVER_NUM_PLOT_FLIGHTS"),
         (args.input_butler, "DONUT_SERVER_INPUT_BUTLER"),
         (args.input, "DONUT_SERVER_INPUT_COLLECTIONS"),
-        (args.refcat_collection, "DONUT_SERVER_REFCAT_COLLECTION"),
-        (args.refcat_repo, "DONUT_SERVER_REFCAT_REPO"),
     ):
         if flag is not None:
             os.environ[var] = str(flag)
 
     # Caught here because otherwise it comes up looking healthy: nothing on the
-    # startup path of this process resolves a calib, so the flights would spawn
+    # startup path of this process opens the repo, so the flights would spawn
     # only to fail their bring-up check. That the repo *resolves* is deliberately
     # not checked: that needs Butler.from_config, and keeping the stack out of
     # this process is load-bearing (uvicorn.run imports the app in-process
@@ -137,37 +121,6 @@ def main() -> None:
         parser.error(
             "an input repo is required; pass -b/--input-butler (or export "
             "DONUT_SERVER_INPUT_BUTLER)"
-        )
-
-    # A collection implies the butler refcat backend. Naming it on the command
-    # line wins over an exported backend, while a collection that merely arrived
-    # in the environment only defaults it.
-    if args.refcat_collection is not None:
-        os.environ["DONUT_SERVER_REFCAT_BACKEND"] = "butler"
-    elif os.environ.get("DONUT_SERVER_REFCAT_COLLECTION"):
-        os.environ.setdefault("DONUT_SERVER_REFCAT_BACKEND", "butler")
-
-    # The one thing this process can check about a butler refcat without
-    # importing the stack: that there is a collection to read. A repo to read it
-    # from is guaranteed by the input-repo check above. Whether the collection
-    # exists, what dataset type it holds and what HTM level that is sharded at
-    # are the coordinator's to resolve -- see check_refcat_config, which is where
-    # a wrong answer becomes fatal.
-    if os.environ.get("DONUT_SERVER_REFCAT_BACKEND") == "butler":
-        if not os.environ.get("DONUT_SERVER_REFCAT_COLLECTION"):
-            parser.error(
-                "DONUT_SERVER_REFCAT_BACKEND=butler needs a collection; pass "
-                "--refcat-collection (or export DONUT_SERVER_REFCAT_COLLECTION)"
-            )
-    elif os.environ.get("DONUT_SERVER_REFCAT_REPO"):
-        # A repo with no collection would otherwise be silently ignored: it reaches
-        # the butler refcat backend alone, so this is someone expecting shards out
-        # of a repo and getting them off disk.
-        parser.error(
-            f"{'--refcat-repo' if args.refcat_repo else 'DONUT_SERVER_REFCAT_REPO'}"
-            " needs a collection; pass --refcat-collection (or export "
-            "DONUT_SERVER_REFCAT_COLLECTION). Without one, reference catalog "
-            "shards come from DONUT_SERVER_REFCAT_DIR and no repo is opened"
         )
 
     # Owned here so the path can be announced; logtail falls back to the same
@@ -186,29 +139,16 @@ def main() -> None:
         f"  plot flights: {os.environ.get('DONUT_SERVER_NUM_PLOT_FLIGHTS', '1')}"
     )
 
-    # Where calibs come from, for the same reason. Read back out of the
+    # Where the inputs come from, for the same reason. Read back out of the
     # environment so it reports what the coordinator will actually see, including
-    # values that came from the shell rather than a flag.
-    print(f"Calibs: repo={os.environ['DONUT_SERVER_INPUT_BUTLER']}")
+    # values that came from the shell rather than a flag. The reference catalog's
+    # name is not among them: it is the task config's `connections.refCat`,
+    # defaulted by the coordinator, so /config is where it is reported.
+    print(f"Inputs: repo={os.environ['DONUT_SERVER_INPUT_BUTLER']}")
     print(
         "  collections="
         f"{os.environ.get('DONUT_SERVER_INPUT_COLLECTIONS', 'LSSTCam/defaults')}"
     )
-
-    # And where the reference catalog comes from, which is now a choice too. The
-    # level is deliberately absent: it is read off the collection's dataset type
-    # by the coordinator, and resolving it here would mean importing the stack.
-    refcat = os.environ.get("DONUT_SERVER_REFCAT_BACKEND", "files")
-    if refcat == "butler":
-        repo = os.environ.get("DONUT_SERVER_REFCAT_REPO") or os.environ.get(
-            "DONUT_SERVER_INPUT_BUTLER", "<unset>"
-        )
-        print(f"Refcat: butler  repo={repo}")
-        print(f"  collections={os.environ.get('DONUT_SERVER_REFCAT_COLLECTION', '<unset>')}")
-    elif refcat == "files":
-        print(f"Refcat: files  dir={os.environ.get('DONUT_SERVER_REFCAT_DIR', '<unset>')}")
-    else:
-        print(f"Refcat: {refcat!r} is not a known backend; /prepare will fail")
 
     # Still generated even though the dashboard no longer asks for one: the token is
     # what protects /prepare and /push from the network. Callers on this host are

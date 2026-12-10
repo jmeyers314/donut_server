@@ -228,7 +228,9 @@ def test_the_input_repo_is_required(monkeypatch):
 
 
 def test_check_passes_on_the_real_repo():
-    """The baseline for the two failure cases below: this repo is fine."""
+    """The baseline for the two failure cases below: this repo is fine. The
+    check covers the reference catalog too, so the search path has to hold the
+    default one (see test_refcat_backend_butler.py)."""
     butler_inputs.check()
 
 

@@ -61,14 +61,13 @@ its POSIX shared memory is kernel-backed with no mount to measure, so the check 
 
 ## Data
 
-Calibs come from a butler repo — see [The input repo](#the-input-repo). The rest is not in the repo
-(28 GB, git-ignored). Locate it yourself — each directory is found through its own environment
-variable, so the data need not live in the checkout:
+Calibs and the reference catalog come from a butler repo — see [The input repo](#the-input-repo).
+The rest is not in the repo (5.1 GB, git-ignored). Locate it yourself — each directory is found
+through its own environment variable, so the data need not live in the checkout:
 
 | variable | needed by | size | contents |
 |---|---|---|---|
 | `DONUT_SERVER_RAW_DIR` | **client** | 5.1 G | real corner-sensor raws, overscan present, ISR-ready |
-| `DONUT_SERVER_REFCAT_DIR` | server | 23 G | Gaia level-5 shards, resharded to level 7 at prepare time (or a butler collection — see below) |
 
 `DONUT_SERVER_RAW_DIR` is read by `client.py` alone (and `--raw-dir` overrides
 it), and holds *assembled* raws. The server never opens one of those: they
@@ -87,28 +86,37 @@ front, only somewhere writable: the coordinator puts one `<job_id>.parquet` ther
 the full result table including the per-donut stamps, plus two smaller tables and a `plots/`
 subdirectory of rendered PNGs — see [Diagnostic plots](#diagnostic-plots).
 
+**These files are never pruned, and at a 30 s cadence they arrive at ~2.0 GB/hour** (16.7 MB a job,
+measured on the r_57 exposure below — the in-memory columns are ~21 MB and parquet compresses). With
+plotting on, the two extra tables and six PNGs take a job from ~18 MB to **~75 MB, so ~8.9 GB/hour**
+— see [Diagnostic plots](#diagnostic-plots), which is also where to look if that is too much.
+Deleting old
+ones is an operator or cron job; nothing in the service does it. They are also safe to delete at any
+time — the Zernikes a client waits for are served from the front-end's memory and never read back
+off disk, so losing a stamp file costs only the stamps. A stray `.parquet.tmp` is the debris of a
+coordinator killed mid-write and can go too.
+
 ```zsh
-export DONUT_SERVER_REFCAT_DIR=$PWD/ref_cat
 export DONUT_SERVER_RAW_DIR=$PWD/raw
 export DONUT_SERVER_STAMP_DIR=$PWD/stamps
 ```
 
 Unset is a loud `RuntimeError` naming the variable, not a silent empty result — but only in the
 process that needs it. A server with no `DONUT_SERVER_RAW_DIR` starts and serves jobs normally,
-since it never opens an assembled raw. The input repo and the refcat tree are different: the
-coordinator checks both before it reports ready, so a missing one is a bring-up failure naming the
-variable rather than a server that looks healthy and 500s on every `/prepare`. The shard directory
-is not wanted when a collection replaces it — `--refcat-collection` needs none. The
-data-dependent tests skip when unset, so `scons`/`pytest` still pass without the data — check the
-skip count.
+since it never opens an assembled raw. The input repo is different: the coordinator checks it before
+it reports ready, so a missing or unusable one is a bring-up failure naming the variable rather than
+a server that looks healthy and 500s on every `/prepare`. The data-dependent tests skip when unset,
+so `scons`/`pytest` still pass without the data — check the skip count.
 
 ### The input repo
 
-Calibs are resolved from a butler repo, which is **required**: it answers the question production
-needs answered, *which* calib was valid when this exposure was taken.
+Calibs and the reference catalog are resolved from a butler repo, which is **required**: it answers
+the question production needs answered, *which* calib was valid when this exposure was taken, and
+it holds the catalog at the level the task reads.
 
 ```zsh
-bin/donutServer.py -b LSSTCam
+bin/donutServer.py -b ~/repo        # production: the catalog's collection is in LSSTCam/defaults
+bin/donutServer.py -b /repo/main -i LSSTCam/defaults,u/jmeyers3/refcats/monster_20250219_aostrim_htm7
 ```
 
 | variable | flag | default | meaning |
@@ -138,72 +146,37 @@ and then 500s on every prepare; the error names both the flag and the variable. 
 coordinator checks it at startup, before it reports ready. The startup banner names the repo and
 collections.
 
-### The reference catalog from a butler collection instead
+### The reference catalog
 
-The reference catalog is still a choice of two, and **naming a collection is what selects it**:
+The catalog is whatever dataset type the task config's `connections.refCat` names, found through
+the same search path as the calibs — the mechanism a pipeline YAML uses to point a task at a
+catalog. The service's default is `monster_20250219_aostrim_htm7`: the Monster trimmed to the rows
+and columns the task reads (g brighter than 18, matching its `magLimit`), one dataset per htm7
+pixel. Not the task's own default of `the_monster_20250219`: a repo built by
+`scripts/export_blitz_repo.py` holds only its visits' share of that one, which would pass every
+startup check and then fail at prepare on the first new field.
 
-```zsh
-bin/donutServer.py --refcat-collection u/jmeyers3/refcats/monster_20250219_aostrim_htm5
-bin/donutServer.py                                      # the <htmid>.fits tree
-```
-
-| variable | flag | default | meaning |
-|---|---|---|---|
-| `DONUT_SERVER_REFCAT_COLLECTION` | `--refcat-collection` | — | comma-separated, highest priority first; giving it implies `=butler` |
-| `DONUT_SERVER_REFCAT_REPO` | `--refcat-repo` | `DONUT_SERVER_INPUT_BUTLER` | where to find that collection, when it is not the input repo |
-| `DONUT_SERVER_REFCAT_BACKEND` | — | `files` | `files` or `butler`; derived from the above, rarely set by hand |
-| `DONUT_SERVER_REFCAT_DATASET_TYPE` | — | discovered | only needed if a collection holds more than one dataset type |
-
-What the butler path buys beyond provenance is that **the shard level stops being
-a constant**. The files tree can only be level 5 — its filenames say so — while a
-collection's level is read off its dataset type's `htmN` dimension at startup, so
-the same data sharded three ways is three values of one variable and nothing else:
+At startup the coordinator checks that the default is an htm7 `SimpleCatalog` and that a collection
+in `-i` holds it; either failure is fatal before the server reports ready. At USDF that collection
+is not in `LSSTCam/defaults`, hence the longer `-i` above. In a repo of your own, chain it in once:
 
 ```zsh
-for lvl in 5 6 7; do ... --refcat-collection u/jmeyers3/refcats/monster_20250219_aostrim_htm$lvl; done
+butler collection-chain ~/repo LSSTCam/defaults --mode extend u/jmeyers3/refcats/monster_20250219_aostrim_htm7
 ```
 
-The level is never configured, only discovered, so it cannot contradict the data;
-a collection sharded *finer* than the task's `htm7` connection is rejected at
-startup rather than at the first push. What the task is handed is level-7 catalogs
-either way — the reshard happens at prepare time, and at level 7 there is nothing
-to reshard. The prepare timings report `source_level` and `n_source_shards`, which
-is how you tell which path actually ran.
+A request can name another catalog with `-c connections.refCat=<dataset type>`, plus its own filter
+overrides if that catalog names its fluxes differently, exactly as in a pipeline YAML. It is checked
+at its first prepare (a bad one is a 400), read through the same search path, and cached apart from
+the default's shards. The prepare timings' `dataset_type` and the job's `/config` dump both say
+which catalog a job used.
 
-Both backends read the same stars: `tests/test_refcat_backend_butler.py` compares
-them column for column over a shard, and skips unless both are configured.
-
-Measured cold on the r_57 field against `/repo/main` over GPFS, refcat prepare is
-1.84 s from the files tree, 2.50 s from htm5, 1.83 s from htm6 and **0.99 s from
-htm7**, with identical output. Finer wins because the envelope is tighter — 447k
-rows at level 7 against 1.15M at level 5 for the same circle — not because the
-reads are fewer. Warm, which takes the filesystem out of it, the order is the
-same (1.25 / 2.10 / 1.40 / 0.73 s), so this is not a GPFS artefact. The default
-is still `files`.
-
-That is one exposure, and one exposure cannot show the other half of the
-question: a dither reads only the source shards the previous pointing did not
-already load, and how many it can keep depends on the level too. (A whole
-prepared entry is never reused between exposures, since its key includes each
-one's own `calib_time`.) Over a sequence, compare one `run_sequence.py --record` per configuration, each
-against a freshly started server. The restart is what empties the shard and
-prepare caches; a second pass through the same server measures only those
-caches, which answer in ~0 s whatever the backend.
-
-A restart does not empty the OS page cache, though, and on a networked
-filesystem evicting that is not enough for a cold read: at SLAC
-`/sdf/data/rubin`, refcats included, is wekafs, and a re-read after
-`posix_fadvise(DONTNEED)` came back as fast as a warm one.
-
-**These files are never pruned, and at a 30 s cadence they arrive at ~2.0 GB/hour** (16.7 MB a job,
-measured on the r_57 exposure below — the in-memory columns are ~21 MB and parquet compresses). With
-plotting on, the two extra tables and six PNGs take a job from ~18 MB to **~75 MB, so ~8.9 GB/hour**
-— see [Diagnostic plots](#diagnostic-plots), which is also where to look if that is too much.
-Deleting old
-ones is an operator or cron job; nothing in the service does it. They are also safe to delete at any
-time — the Zernikes a client waits for are served from the front-end's memory and never read back
-off disk, so losing a stamp file costs only the stamps. A stray `.parquet.tmp` is the debris of a
-coordinator killed mid-write and can go too.
+Why level 7: refcat prepare on the r_57 field, cold against `/repo/main` over GPFS, measured 1.84 s
+from the old level-5 files tree, 2.50 s from an htm5 collection, 1.83 s from htm6 and **0.99 s from
+htm7**, with identical output, and the production bench over a sequence of exposures agreed (0.84 s
+against 1.97 s for the files tree). Finer wins because the envelope is tighter — 447k rows at level
+7 against 1.15M at level 5 for the same circle — and because a level-7 shard is handed to the task
+as read, with nothing to reshard. The task's connection is itself `htm7`, so a catalog at any other
+level is refused rather than resharded.
 
 ### Why the stamps are a separate endpoint
 
@@ -538,13 +511,13 @@ ordinary state for the ~17 s after a job reports DONE, exactly as `/result/<job_
 ## Verification
 
 ```zsh
-python -m pytest tests/ -q                      # 353 tests; the 22 calib and prepared-
-                                                # cache ones skip unless
-                                                # DONUT_SERVER_INPUT_BUTLER is set, the 23
-                                                # butler-refcat ones unless
-                                                # DONUT_SERVER_REFCAT_COLLECTION is too, and
-                                                # the RUN-fallback one also needs a repo
-                                                # whose chain includes the producer runs
+python -m pytest tests/ -q                      # 333 tests; the 47 that read the input
+                                                # repo skip unless
+                                                # DONUT_SERVER_INPUT_BUTLER is set (its
+                                                # search path must hold the default
+                                                # reference catalog), and the RUN-fallback
+                                                # one also needs a repo whose chain
+                                                # includes the producer runs
 scons                                           # same suite, but sconsUtils rebuilds the
                                                 # environment from an allowlist -- a
                                                 # DONUT_SERVER_* variable missing from
@@ -642,17 +615,16 @@ Acceptance criteria for the r_57 exposure — a packaging or refactoring change 
 path, so any movement here means import order or thread clamping regressed:
 
 - boresight `ra=283.6660 dec=-28.1326`
-- prepare: `source_level: 5`, `n_source_shards: 10`, `n_level7_shards: 160`, `n_rows: 1148693`
-  (~0.5–0.7 s cold, ~0.0003 s on a repeat). These are the level-5 numbers; a finer
-  collection envelopes the same circle more tightly, so it loads fewer shards and
-  fewer rows, and only `source_level: 5` is comparable to the line above
+- prepare `refcat`: `dataset_type: monster_20250219_aostrim_htm7`, `n_shards: 64`,
+  `n_rows: 447417` (~1–1.5 s cold over GPFS, under 0.2 s on production's local repo, ~0.0003 s on
+  a repeat)
 - prepare `task`: `reused: false` and ~0.14 s on the first prepare or any changed override list,
   `reused: true` and ~0 s on a repeat. `calib` must stay `reused: true` across an override-only
   change — if it reloads, the two guards have been folded together
 - prepare `calib`: a *filter* change must report `detector_reused: true` and `filter_reused: false`.
   If both go false, the two calib halves have been folded back together. The detector half's
   datasets do not depend on the filter, so the butler resolves it to the same ids
-- `n_input_datasets: 208`
+- `n_input_datasets: 112` (48 raws and calibs, 64 refcat shards)
 - **63 donut rows** across 8 detectors, 28/29 groups fit, with the calibs the old flat tree held.
   `/repo/main`'s `LSSTCam/defaults` resolves different calibs at this exposure's time and gives
   62 rows, 28/28, so compare runs against the same repo

@@ -45,9 +45,10 @@ Scratch list, arbitrary order.
 - [ ] **Bulk calib resolution** — every prepare resolves the calibs again,
       with one `find_dataset` per (type, detector): 40 calls, ~0.26 s per
       exposure on production, the largest single cost in a prepare there
-      (the refcat averaged ~0.09 s on the htm7 bench). One query per type, as the refcat side does, might cut it to tens
-      of ms, but whether the butler can do a find-first calibration lookup at
-      an instant in one query is unverified, and pipetask's own per-quantum
+      (the refcat averaged ~0.09 s on the htm7 bench). One query per type, as
+      the refcat side does, might cut it to tens of ms, but whether the butler
+      can do a find-first calibration lookup at an instant in one query is
+      unverified, and pipetask's own per-quantum
       path raises `NotImplementedError` for this task (see
       `butler_inputs._find`). Resolving on every prepare is not the thing to
       drop: it is what lets a chain edit take effect without a restart.
@@ -116,17 +117,34 @@ Scratch list, arbitrary order.
       criteria record for the files path on other hardware. It would have to
       make 700k surplus rows nearly free to change the answer.
 
-      So the remaining question is only whether to **make htm7 the default**,
-      which means an htm7 collection on the production host and retiring the
-      `files` backend with it. The 50 ms/dataId trap matters here: at level 7 a
-      pointing is 64 shards, so bulk ref resolution is what keeps this at 1 s.
-      See `Reference Catalog Storage.md` for the storage-format measurements,
-      whose GPFS caveats still stand for everything there.
+      Decided: **htm7 only**, on the production bench (2026-12-10, 9
+      exposures, butler calibs): refcat 0.84 s a sequence at htm7 against 1.97 s
+      for the files tree, 2.10 s at htm6 and 3.09 s at htm5, with identical
+      donuts. The files backend, the reshard and level discovery are gone; the
+      catalog is the task config's `connections.refCat`, defaulting to
+      `monster_20250219_aostrim_htm7`, found through the input search path.
+      The 50 ms/dataId trap still matters: at level 7 a pointing is 64 shards,
+      so bulk ref resolution is what keeps this fast. See `Reference Catalog
+      Storage.md` for the storage-format measurements, whose GPFS caveats
+      still stand for everything there.
 
-- [x] **Get ref cat from the butler too** — `DONUT_SERVER_REFCAT_COLLECTION`
-      selects `ButlerRefCatBackend`; the file backend stays as the default. The
-      shard level is discovered from the dataset type rather than configured,
-      which is what makes the item above a one-variable experiment.
+- [x] **Get ref cat from the butler too** — now the only source; see the item
+      above.
+
+- [ ] **Export the trimmed refcat with a blitz repo** —
+      `scripts/export_blitz_repo.py` exports `the_monster_20250219` shards
+      within 1.85° of its visits, short of the service's 2.0°
+      `FIELD_RADIUS_DEG`, and not the trimmed catalog the service reads by
+      default. A repo built from one therefore needs the whole-sky
+      `monster_20250219_aostrim_htm7` collection imported separately and
+      chained in; exporting the visits' share of that instead, out to 2.0°,
+      would make a blitz repo enough on its own.
+
+- [ ] **`_PREPARE_COMMANDS` is never pruned** — deliberately, since a key's
+      command is what a push-time reload rebuilds from. But every exposure is
+      a new key (its `calib_time` is in it), and at htm7 a key holds 64 shard
+      ids, so a 30 s cadence adds ~13 MB a day to a long-lived coordinator.
+      Pruning commands whose jobs are finished would bound it.
 
 - [ ] **Say which paths replay substitution covers** — the `EMUIMAGE` marker
       gates substitution inside `replay.substituted_headers`, which only the
