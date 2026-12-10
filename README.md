@@ -175,6 +175,20 @@ reads are fewer. Warm, which takes the filesystem out of it, the order is the
 same (1.25 / 2.10 / 1.40 / 0.73 s), so this is not a GPFS artefact. The default
 is still `files` because it needs no repo.
 
+That is one exposure, and one exposure cannot show the other half of the
+question: a dither reads only the source shards the previous pointing did not
+already load, and how many it can keep depends on the level too. (A whole
+prepared entry is never reused between exposures, since its key includes each
+one's own `calib_time`.) Over a sequence, compare one `run_sequence.py --record` per configuration, each
+against a freshly started server. The restart is what empties the shard and
+prepare caches; a second pass through the same server measures only those
+caches, which answer in ~0 s whatever the backend.
+
+A restart does not empty the OS page cache, though, and on a networked
+filesystem evicting that is not enough for a cold read: at SLAC
+`/sdf/data/rubin`, refcats included, is wekafs, and a re-read after
+`posix_fadvise(DONTNEED)` came back as fast as a warm one.
+
 **A flag is a way of setting its variable**, which is the only transport that
 reaches the coordinator children, so precedence is the usual
 **flag > exported > default**. Passing `-b` therefore selects the butler backend

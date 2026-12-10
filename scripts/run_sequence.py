@@ -34,14 +34,22 @@ against, so forcing one currently fails at `/prepare`. Anything outside
 `CWFS`/`ACQ`/`SCIENCE`/`OBJECT` is fitted and flagged in its banner, so a
 nonsense result is attributable at a glance.
 
+`--record FILE` keeps what the terminal shows as JSON lines, one per exposure,
+so runs against different server configurations can be compared afterwards
+rather than scrolled back through. Failures get a line too: a gap in the
+record would read as an exposure that was never attempted.
+
     scripts/run_sequence.py --delay 60
     scripts/run_sequence.py --glob 'MC_O_20260713_*?50' --delay 39
     scripts/run_sequence.py --delay 0 --dry-run
+    scripts/run_sequence.py --delay 0 --record htm7.jsonl
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import fnmatch
+import json
 import os
 import sys
 import time
@@ -87,12 +95,13 @@ def submit_exposure(
     any_imgtype: bool = False,
     dry_run: bool = False,
     images: bool = False,
-) -> str:
+) -> tuple[str, dict]:
     """POST one exposure directory to `/submit` and report what came back.
 
     Returns the state the server answered with -- `DONE`, `SKIPPED` or
     `DRY_RUN` -- so the caller can tell a declined calibration frame from a
-    failure. Anything else raises, since every other outcome is an HTTP error.
+    failure, and alongside it what `--record` keeps of the exchange. Anything
+    else raises, since every other outcome is an HTTP error.
     """
     headers = {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -114,6 +123,7 @@ def submit_exposure(
         headers=headers,
         timeout=SUBMIT_TIMEOUT_S,
     )
+    submit_s = time.monotonic() - t0
     client.raise_for_status(resp)
     body = resp.json()
     state = str(body.get("state", "?"))
@@ -131,17 +141,15 @@ def submit_exposure(
     if note := body.get("note"):
         print(f"  note: {note}")
 
+    kept: dict = {"submit_s": submit_s, "exposure": exposure}
     if state == "DRY_RUN":
-        return state
+        return state, kept
     if state == "SKIPPED":
         print(f"  skipped: {body.get('reason')}")
-        return state
+        return state, {**kept, "reason": body.get("reason")}
 
     job_id = body["job_id"]
-    print(
-        f"  submit -> state={state} job_id={job_id} "
-        f"({time.monotonic() - t0:.3f}s)"
-    )
+    print(f"  submit -> state={state} job_id={job_id} ({submit_s:.3f}s)")
     for label, timings in (
         ("prepare", body.get("prepare_timings")),
         ("submit", body.get("timings")),
@@ -149,8 +157,42 @@ def submit_exposure(
         for key, value in (timings or {}).items():
             print(f"    {label}.{key}: {value}")
 
-    client.report_result(host, headers, job_id, RESULT_WAIT_S, images)
-    return state
+    result_data = client.report_result(host, headers, job_id, RESULT_WAIT_S, images)
+    # Less the column list, which is the same 59 names on every line.
+    summary = (result_data.get("result") or {}).get("summary") or {}
+    return state, {
+        **kept,
+        "job_id": job_id,
+        "flight": body.get("flight"),
+        "generation": body.get("generation"),
+        "prepare_timings": body.get("prepare_timings"),
+        "timings": body.get("timings"),
+        "summary": {k: v for k, v in summary.items() if k != "columns"},
+    }
+
+
+def coordinator_health(host: str, token: str, flight: int | None) -> dict | None:
+    """The pid and RSS of the flight that served a job, from `/health`.
+
+    Sampled once the result is in, so it is the coordinator's resident size
+    with that exposure's refcat and calibs held -- the number that moves when a
+    backend keeps more rows. The pid is what shows a coordinator was respawned
+    mid-sequence, which empties its caches and so invalidates any timing taken
+    across the restart. `rss_bytes` is None on a platform without /proc.
+
+    None rather than a raise when `/health` cannot answer: a missing sample
+    should not turn a fitted exposure into a failed one.
+    """
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        resp = requests.get(f"{host}/health", headers=headers, timeout=10)
+        flights = resp.json().get("flights") or []
+    except (requests.RequestException, ValueError):
+        return None
+    for entry in flights:
+        if entry.get("index") == flight:
+            return {"pid": entry.get("pid"), "rss_bytes": entry.get("rss_bytes")}
+    return None
 
 
 def main() -> None:
@@ -207,6 +249,14 @@ def main() -> None:
         help="have the server resolve and report every matched exposure "
         "without preparing or fitting any of them",
     )
+    parser.add_argument(
+        "--record",
+        metavar="FILE",
+        help="write one JSON line per exposure to FILE: its state, the /submit "
+        "round trip, prepare and push timings, the result summary and the "
+        "serving coordinator's RSS. FILE must not already exist, so two runs "
+        "are never mixed in one record",
+    )
     # Same -c/-C semantics as donutClient.py: shared dest, so command-line
     # order is preserved and the last write to a field wins. Applied to every
     # exposure in the sequence.
@@ -249,15 +299,27 @@ def main() -> None:
         )
     print(f"matched {len(directories)} exposure(s) in {args.root!r}")
 
+    # Opened before the first request, like the token check: a name that is
+    # already taken should cost nothing, not a sequence's worth of fits. Each
+    # line is flushed as it is written, so an interrupted run keeps its lines.
+    record = None
+    if args.record:
+        try:
+            record = open(args.record, "x")
+        except FileExistsError:
+            parser.error(f"--record {args.record!r} already exists")
+
     failures: list[str] = []
     skipped: list[str] = []
     for index, directory in enumerate(directories, start=1):
         name = os.path.basename(directory)
         started = time.monotonic()
+        started_at = datetime.datetime.now(datetime.timezone.utc)
+        state, kept, error = "FAILED", {}, None
 
         print(f"\n=== [{index}/{len(directories)}] {name} ===")
         try:
-            state = submit_exposure(
+            state, kept = submit_exposure(
                 args.host,
                 args.token,
                 directory,
@@ -274,15 +336,37 @@ def main() -> None:
             # directory should not end an overnight run.
             print(f"  submit failed: {exc}")
             failures.append(name)
+            error = str(exc)
         except requests.RequestException as exc:
             print(f"  request failed: {exc}")
             failures.append(name)
+            error = str(exc)
         except Exception as exc:
             print(f"  failed: {type(exc).__name__}: {exc}")
             failures.append(name)
+            error = f"{type(exc).__name__}: {exc}"
         else:
             if state == "SKIPPED":
                 skipped.append(name)
+
+        if record is not None:
+            line = {
+                "index": index,
+                "name": name,
+                "directory": os.path.abspath(directory),
+                "started_at": started_at.isoformat(timespec="seconds"),
+                "elapsed_s": time.monotonic() - started,
+                "state": state,
+                **kept,
+            }
+            if error is not None:
+                line["error"] = error
+            if state == "DONE":
+                line["coordinator"] = coordinator_health(
+                    args.host, args.token, kept.get("flight")
+                )
+            record.write(json.dumps(line) + "\n")
+            record.flush()
 
         if index == len(directories):
             break
@@ -298,6 +382,9 @@ def main() -> None:
                 f"  behind cadence by {-remaining:.1f}s "
                 f"({elapsed:.1f}s elapsed > {args.delay:g}s) -- continuing immediately"
             )
+
+    if record is not None:
+        record.close()
 
     done = len(directories) - len(failures) - len(skipped)
     print(f"\n{done}/{len(directories)} exposure(s) succeeded")

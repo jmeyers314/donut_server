@@ -374,13 +374,17 @@ def run_once(
 
 def report_result(
     host: str, headers: dict, job_id: str, wait: float, images: bool = False
-) -> None:
+) -> dict:
     """Fetch one job's result and print it: summary, table, optional stamps.
 
     Shared by the two ways a job is started -- `run_once`'s `/prepare` +
     `/push` and `scripts/run_sequence.py`'s `/submit` -- because everything
     here is keyed on the job id, and so is the same whichever way the pixels
     reached the server.
+
+    Returns the `/result` body as it arrived, so a caller keeping a record of
+    the run -- `run_sequence.py --record` -- has the summary without asking
+    for it a second time.
     """
     t0 = time.monotonic()
     resp = requests.get(
@@ -395,7 +399,7 @@ def report_result(
     result = result_data.get("result") or {}
     if result.get("error"):
         print(f"  error: {result['error']}")
-        return
+        return result_data
     if result.get("quantum"):
         print(f"  quantum: {result['quantum']}")
     summary = dict(result.get("summary") or {})
@@ -404,7 +408,7 @@ def report_result(
         print(f"  {key}: {value}")
 
     if not result_data.get("table_url"):
-        return
+        return result_data
     t0 = time.monotonic()
     resp = requests.get(f"{host}{result_data['table_url']}", headers=headers, timeout=60)
     raise_for_status(resp)
@@ -413,6 +417,7 @@ def report_result(
 
     if images and result_data.get("images_url"):
         fetch_images(f"{host}{result_data['images_url']}", headers, job_id)
+    return result_data
 
 
 def fetch_images(url: str, headers: dict, job_id: str) -> None:
