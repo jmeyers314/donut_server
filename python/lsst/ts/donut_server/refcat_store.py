@@ -110,11 +110,11 @@ def refcat_repo() -> str:
     should not have to say so twice.
     """
     d = os.environ.get("DONUT_SERVER_REFCAT_REPO") or os.environ.get(
-        "DONUT_SERVER_BUTLER_REPO"
+        "DONUT_SERVER_INPUT_BUTLER"
     )
     if not d:
         raise RuntimeError(
-            "Neither DONUT_SERVER_REFCAT_REPO nor DONUT_SERVER_BUTLER_REPO is "
+            "Neither DONUT_SERVER_REFCAT_REPO nor DONUT_SERVER_INPUT_BUTLER is "
             "set, but DONUT_SERVER_REFCAT_BACKEND=butler requires one; point it "
             "at a butler repo root or an alias (see README)."
         )
@@ -435,10 +435,11 @@ class ButlerRefCatBackend:
     """Shards resolved through a butler collection of real afw refcats.
 
     The Butler is constructed per load and closed, never cached, for the reason
-    ButlerCalibBackend gives: the task forks eight cutout workers per push, and
-    an inherited live registry connection is unsupported even where it appears to
-    work -- for the PostgreSQL registry a production repo actually has, a libpq
-    socket shared between parent and child corrupts both sides' protocol state.
+    butler_inputs.open_butler gives: the task forks eight cutout workers per
+    push, and an inherited live registry connection is unsupported even where it
+    appears to work -- for the PostgreSQL registry a production repo actually
+    has, a libpq socket shared between parent and child corrupts both sides'
+    protocol state.
     `load` is a generator, so its butler lives exactly as long as the loop that
     drains it, which is inside one /prepare and well before any fork.
 

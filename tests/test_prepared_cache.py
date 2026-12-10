@@ -1,9 +1,9 @@
 """The LRU cache of (task, calib, refcat) bundles that replaces the old
 per-resource singleton globals -- see HANDOFF_prepare_lru_cache.md.
 
-Needs real calib and refcat data (small: 8 detectors' worth), so it skips
-whole when DONUT_SERVER_CALIB_DIR / DONUT_SERVER_REFCAT_DIR are unset, the
-same convention test_refcat_store.py uses.
+Needs a real input repo for the calibs and real refcat data, so it skips whole
+when DONUT_SERVER_INPUT_BUTLER / DONUT_SERVER_REFCAT_DIR are unset, the same
+convention test_refcat_store.py uses.
 """
 import os
 
@@ -11,11 +11,11 @@ import pytest
 
 from lsst.ts.donut_server import coordinator
 
-CALIB_DIR = os.environ.get("DONUT_SERVER_CALIB_DIR", "")
+REPO = os.environ.get("DONUT_SERVER_INPUT_BUTLER", "")
 REFCAT_DIR = os.environ.get("DONUT_SERVER_REFCAT_DIR", "")
-NO_DATA = f"needs DONUT_SERVER_CALIB_DIR and DONUT_SERVER_REFCAT_DIR, got {CALIB_DIR!r}/{REFCAT_DIR!r}"
+NO_DATA = f"needs DONUT_SERVER_INPUT_BUTLER and DONUT_SERVER_REFCAT_DIR, got {REPO!r}/{REFCAT_DIR!r}"
 
-pytestmark = pytest.mark.skipif(not (CALIB_DIR and REFCAT_DIR), reason=NO_DATA)
+pytestmark = pytest.mark.skipif(not (REPO and REFCAT_DIR), reason=NO_DATA)
 
 # Same pointing throughout: what varies between commands below is the
 # physical_filter, which is enough to force a distinct calib_key (and hence a
@@ -24,9 +24,9 @@ BORESIGHT = (283.666, -28.1326)
 PHYSICAL_FILTERS = ("r_57", "g_6", "i_39", "u_24")
 
 # The r_57 exposure's own midpoint. Held fixed across these commands so the
-# physical_filter stays the only thing that varies; the files backend ignores it
-# anyway, but it is part of the key, so a varying one would make every prepare
-# below a distinct entry for a reason unrelated to what each test is checking.
+# physical_filter stays the only thing that varies: the time selects calibs and
+# is part of the key, so a varying one would make every prepare below a
+# distinct entry for a reason unrelated to what each test is checking.
 CALIB_TIME = "2026-07-14T05:42:02.206"
 
 
@@ -41,13 +41,11 @@ def prepare_command(physical_filter: str) -> dict:
 
 
 @pytest.fixture(autouse=True)
-def files_backend(monkeypatch):
-    """Pin the files backends: these tests describe the cache, not the backends,
-    and a developer shell with DONUT_SERVER_CALIB_BACKEND=butler or
-    DONUT_SERVER_REFCAT_BACKEND=butler exported would otherwise silently
-    retarget them at a repo -- and the refcat one would change the shard level,
-    which is part of the composite key these tests assert on."""
-    monkeypatch.setenv("DONUT_SERVER_CALIB_BACKEND", "files")
+def files_refcat(monkeypatch):
+    """Pin the files refcat: these tests describe the cache, not the refcat
+    backends, and a developer shell with DONUT_SERVER_REFCAT_BACKEND=butler
+    exported would otherwise change the shard level, which is part of the
+    composite key these tests assert on."""
     monkeypatch.setenv("DONUT_SERVER_REFCAT_BACKEND", "files")
 
 
@@ -164,8 +162,9 @@ def test_calib_cap_evicts_by_physical_filter(monkeypatch):
     for physical_filter in ("r_57", "g_6", "i_39"):
         coordinator.ensure_prepared(prepare_command(physical_filter))
 
-    assert "r_57" not in coordinator._FILTER_CALIB_CACHE
-    assert set(coordinator._FILTER_CALIB_CACHE) == {"g_6", "i_39"}
+    # By the filter each entry holds, not by key: the keys are dataset-id sets.
+    held = {filtered.physical_filter for filtered in coordinator._FILTER_CALIB_CACHE.values()}
+    assert held == {"g_6", "i_39"}
     # The cap bounds only the filter-dependent half; the other one outlives
     # every eviction that happened above.
     assert coordinator._DETECTOR_CALIB_CACHE is not None

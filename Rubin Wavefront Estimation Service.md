@@ -77,10 +77,9 @@ States: `PREPARED → RECEIVING → COMPUTING → DONE` (or `ERROR`).
    `build_quantum_context`. Also pays the one-time `DimensionUniverse` + task construction
    + pyarrow init. Raw-independent precompute belongs here.
 
-   Where calibs come from is a backend (`DONUT_SERVER_CALIB_BACKEND`): flat FITS files, or a real
-   butler repo. The backend answers an *identity* per half — the resolved dataset ids under the
-   butler — and that identity is what each cache is keyed on, so a recertification invalidates
-   exactly the half whose datasets changed. Every prepare re-resolves, because the resolve is what
+   Calibs are resolved from the input butler repo (`butler_inputs.py`). Each half is keyed on the
+   dataset ids it resolved to, so a recertification invalidates exactly the half whose datasets
+   changed. Every prepare re-resolves, because the resolve is what
    produces the key; it reads no pixels, so a hit is still cheap.
 2. **push** (pixels ready): blob streamed into shared memory, layout handed to the coordinator, which
    rebuilds exposures, builds the butler, and runs the task. Blocks until done.
@@ -92,13 +91,13 @@ All endpoints require `Authorization: Bearer <token>`, except `GET /health`, whe
 supervisor's probe can reach it.
 
 - `POST /prepare` — JSON `{physical_filter, boresight_ra, boresight_dec, calib_time}`. `physical_filter`
-  is the full label (`r_57`), not the band (`r`): it is the token the flat and intrinsicZernikes filenames
+  is the full label (`r_57`), not the band (`r`): it is the dimension the flat and intrinsicZernikes datasets
   carry, and **required** (400 if missing, not a string, or blank — shape only; whether calibs exist for
-  the value is the coordinator's answer to give, with the path it looked for). Boresight is in degrees and
+  the value is the coordinator's answer to give, with the collections it searched). Boresight is in degrees and
   **required** (400 if missing, non-numeric or non-finite — `json` parses a bare `NaN` token, so finiteness
   is checked in the web process): it is what lets refcat shards preload before pixels exist.
-  `calib_time` is when the exposure was taken, ISO-8601 TAI, and **required**: it is what the butler
-  backend resolves calibs against, and an absent time in `daf_butler` means excluding every CALIBRATION
+  `calib_time` is when the exposure was taken, ISO-8601 TAI, and **required**: it is what calibs are
+  resolved against, and an absent time in `daf_butler` means excluding every CALIBRATION
   collection rather than relaxing the constraint — i.e. silently wrong calibs rather than an error. Its
   shape is checked here but it is *parsed* in the coordinator, since this process imports no astropy; a
   value that parses nowhere comes back 400 tagged `calib_time`. The client sends the exposure
@@ -107,7 +106,7 @@ supervisor's probe can reach it.
   Returns `job_id`, state, `timings: {calib: {...}, refcat: {...}}`; both sub-dicts carry the same keys
   whether the work was done or reused, so the shape never changes. `calib` additionally carries
   `detector_reused` and `filter_reused`, since its `reused` (true only when *neither* half was built)
-  cannot by itself distinguish a cold start from a filter change, plus `backend` and `resolve_s`.
+  cannot by itself distinguish a cold start from a filter change, plus `resolve_s`.
 
   **Resolution defers to the butler.** The collection chain is flattened in order and passed
   *unfiltered*, matching what `pipetask run` does: `AllDimensionsQuantumGraphBuilder` applies no
@@ -179,7 +178,7 @@ The task's `refCat` connection declares `dimensions=("htm7",)`. `refcat_store.py
 resharding to level 7 **in memory** at prepare; its module docstring records the two facts that force the
 shape of the code — and which of them the backend in use retires.
 
-Where the shards come from is a backend, selected the way the calib one is. `files` (the default) reads
+Where the shards come from is a backend. `files` (the default) reads
 the tree above; `butler` reads a collection of real afw refcats named by `DONUT_SERVER_REFCAT_COLLECTION`,
 which retires the astropy conversion entirely — those catalogs arrive with their own schema and their own
 `REFCAT_FORMAT_VERSION`. The same dataset exists as `u/jmeyers3/refcats/monster_20250219_aostrim_htm{5,6,7}`,
@@ -241,9 +240,6 @@ all-zero, variance all-zero, WCS present, Detector attached with 8 amps whose `r
 exactly — overscan present, ISR-ready. `VisitInfo.id` matches the filename's visit; `DAYOBS`/`GROUPID`
 supply `day_obs`/`group`.
 
-`calib/` holds `ptc_<det>`, `linearizer_<det>`, `crosstalk_<det>` (filter-independent) and
-`flat_<det>_<physical_filter>`, `intrinsicZernikes_<det>_<physical_filter>` for all six filters.
-
 ## The hand-built Butler
 
 No Registry, SQLite, or obs_lsst camera package. `coordinator.build_quantum_context` constructs a bare
@@ -264,12 +260,15 @@ but costs +3 GB CoW, monkeypatching a pipe_base test class, and a safety propert
 
 The modules live in `python/lsst/ts/donut_server/` and are imported as
 `from lsst.ts.donut_server import protocol`; they are named bare below for brevity. `tests/` stays at
-the repo root, and the three data trees are located by `DONUT_SERVER_{CALIB,REFCAT,RAW}_DIR`.
+the repo root, the two data trees are located by `DONUT_SERVER_{REFCAT,RAW}_DIR`, and calibs come
+from the input repo.
 
 - `protocol.py` — blob pack/unpack, `parse_layout` (framing only, no payload copies), `split_parts`.
   Stdlib-only on purpose, so it stays cheap for the web process.
 - `exposure_codec.py` — `ExposureF` <-> wire bytes. Imported by `client.py` and `coordinator.py`, never by
   `protocol.py`.
+- `butler_inputs.py` — the input repo: config, `open_butler`, the startup `check`, and calib
+  resolution (`resolve_calibs`, `get_calibs`). Imported only by `coordinator.py`.
 - `refcat_store.py` — the source → level-7 bridge: the two backends
   (`FilesRefCatBackend`, `ButlerRefCatBackend`), shared `Schema` for the first of them, HTM geometry
   (`shard_ids_for_pointing`, `shard_ids_for_exposures`), `htm_data_id`, `load_and_reshard`, `RefCatStore`
@@ -315,7 +314,7 @@ the repo root, and the three data trees are located by `DONUT_SERVER_{CALIB,REFC
 - **The raws' `physicalLabel` is cross-checked against the physical_filter `prepare` loaded** — otherwise
   the wrong flats are applied silently. Comparing `bandLabel` would only check a 6-valued projection of the
   key, so two filters sharing a band would pass while paired with the wrong flat; this compares the literal
-  string that selected the flat files.
+  string that selected the flats.
 - **The raws' refcat shard coverage is cross-checked against what `prepare` loaded**, same reasoning: a
   pointing mismatch would degrade astrometry silently. The check compares level-5 id *sets* computed from
   the raws' own WCSs, not an angular tolerance, and **must use a 400 px margin, not 300** — see
@@ -397,12 +396,12 @@ the repo root, and the three data trees are located by `DONUT_SERVER_{CALIB,REFC
 
 ## Verification
 
-See README.md for the eups setup and the three `DONUT_SERVER_*_DIR` variables this assumes.
+See README.md for the eups setup, the input repo and the `DONUT_SERVER_*_DIR` variables this assumes.
 
 ```zsh
 python -m pytest tests/ -q                      # 85 tests
 python -m lsst.ts.donut_server.coordinator      # full prepare -> push, no FastAPI
-bin/donutServer.py                              # then, in another shell:
+bin/donutServer.py -b <repo>                    # then, in another shell:
 bin/donutClient.py --token <tok> --visit 2026071300478 --wait 60
 ```
 

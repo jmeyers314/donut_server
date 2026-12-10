@@ -12,14 +12,22 @@ from lsst.sconsUtils import env, scripts
 # has no skip guard, because it needs no data and _build_entry resolves it on
 # every prepare. Omitting it does not cost coverage, it fails the prepared-cache
 # tests outright under `scons` while `pytest` alone passes.
+#
+# The last four are the butler's own, and the same applies to them: a repo
+# named by alias (`/repo/main` at USDF) needs the repository index to resolve,
+# and a PostgreSQL registry its libpq login, so without them every test that
+# opens the input repo fails rather than skips.
 for var in (
-    "DONUT_SERVER_CALIB_DIR",
     "DONUT_SERVER_REFCAT_DIR",
     "DONUT_SERVER_RAW_DIR",
     "DONUT_SERVER_REPLAY_DIR",
     "DONUT_SERVER_STAMP_DIR",
-    "DONUT_SERVER_BUTLER_REPO",
-    "DONUT_SERVER_BUTLER_COLLECTIONS",
+    "DONUT_SERVER_INPUT_BUTLER",
+    "DONUT_SERVER_INPUT_COLLECTIONS",
+    "DAF_BUTLER_REPOSITORY_INDEX",
+    "DAF_BUTLER_REPOSITORIES",
+    "PGUSER",
+    "PGPASSFILE",
 ):
     if var in os.environ:
         env["ENV"][var] = os.environ[var]

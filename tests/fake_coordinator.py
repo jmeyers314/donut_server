@@ -115,13 +115,13 @@ def hang_before_hello(conn, shm_name: str, script=()) -> None:
         time.sleep(3600)
 
 
-FATAL_REASON = "DONUT_SERVER_BUTLER_REPO '/nope' is not a usable butler repo"
+FATAL_REASON = "DONUT_SERVER_INPUT_BUTLER '/nope' is not a usable butler repo"
 
 
 def fatal_before_hello(conn, shm_name: str, script=()) -> None:
     """Models a misconfigured service: reports a fatal config error, then dies.
 
-    Mirrors the real coordinator's check_calib_config branch -- the `fatal`
+    Mirrors the real coordinator's startup input check -- the `fatal`
     event in place of the hello, then an immediate exit -- which is what lets a
     test assert the front-end never retries it.
     """

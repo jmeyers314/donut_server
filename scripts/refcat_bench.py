@@ -398,7 +398,7 @@ def main() -> None:
         "--refcat-repo",
         help="passed to the server for collection configurations only; by "
         "default the server's own DONUT_SERVER_REFCAT_REPO or "
-        "DONUT_SERVER_BUTLER_REPO",
+        "DONUT_SERVER_INPUT_BUTLER",
     )
     parser.add_argument("--port", type=int, default=endpoint.DEFAULT_PORT)
     parser.add_argument(

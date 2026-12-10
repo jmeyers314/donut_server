@@ -1,26 +1,23 @@
-"""The butler calib backend: resolution semantics and the identity-keyed caches.
+"""Calibs from the input repo: resolution and the identity-keyed caches.
 
 Needs a real butler repo, so the whole module skips when
-DONUT_SERVER_BUTLER_REPO is unset -- the same convention test_refcat_store.py
-uses for its data directories. The files backend is covered by
-test_prepared_cache.py, which pins itself to `files` for the same reason this
-module pins itself to `butler`.
+DONUT_SERVER_INPUT_BUTLER is unset -- the same convention test_refcat_store.py
+uses for its data directories.
 
 What is worth testing here is *which* datasets get resolved rather than that
-FITS parsing works: the loading code is shared with the files path, while the
-resolution rule -- defer to the butler, do not filter the collection chain -- is
-this backend's whole reason to exist and the thing a later refactor would most
-plausibly "tidy up" into incorrectness.
+FITS parsing works: the resolution rule -- defer to the butler, do not filter
+the collection chain -- is the thing a later refactor would most plausibly
+"tidy up" into incorrectness.
 """
 import functools
 import os
 
 import pytest
 
-from lsst.ts.donut_server import coordinator
+from lsst.ts.donut_server import butler_inputs, coordinator
 
-REPO = os.environ.get("DONUT_SERVER_BUTLER_REPO", "")
-NO_REPO = f"needs DONUT_SERVER_BUTLER_REPO, got {REPO!r}"
+REPO = os.environ.get("DONUT_SERVER_INPUT_BUTLER", "")
+NO_REPO = f"needs DONUT_SERVER_INPUT_BUTLER, got {REPO!r}"
 
 pytestmark = pytest.mark.skipif(not REPO, reason=NO_REPO)
 
@@ -47,14 +44,13 @@ def prepare_command(physical_filter: str = "r_57", calib_time: str = CALIB_TIME)
 
 
 @pytest.fixture(autouse=True)
-def butler_backend(monkeypatch):
-    """Pin the butler backend and reset both calib caches.
+def clean_calib_caches():
+    """Reset both calib caches.
 
     The detector half is a slot that nothing evicts in production, so without
     this reset the first test to run leaves it populated and every later
     `detector_reused is False` assertion becomes order-dependent.
     """
-    monkeypatch.setenv("DONUT_SERVER_CALIB_BACKEND", "butler")
     coordinator._FILTER_CALIB_CACHE.clear()
     coordinator._DETECTOR_CALIB_CACHE = None
     yield
@@ -65,9 +61,8 @@ def butler_backend(monkeypatch):
 def test_a_cold_resolve_finds_every_required_calib():
     calib, timings = coordinator._ensure_calib(prepare_command())
 
-    assert timings["backend"] == "butler"
     assert timings["reused"] is False
-    assert sorted(calib.ptc_by_name) == sorted(coordinator.CORNER_DETECTOR_NAMES.values())
+    assert sorted(calib.ptc_by_name) == sorted(butler_inputs.CORNER_DETECTOR_NAMES.values())
     assert len(calib.linearizer_by_name) == N_DETECTORS
     assert len(calib.crosstalk_by_name) == N_DETECTORS
     assert len(calib.flat_by_name) == N_DETECTORS
@@ -75,11 +70,11 @@ def test_a_cold_resolve_finds_every_required_calib():
 
 
 def test_the_cache_keys_are_resolved_dataset_ids():
-    """Not the physical_filter, which is the files backend's identity: a
-    recertification changes which datasets a filter resolves to without changing
-    the filter, and keying on the filter would then serve stale calibs forever.
+    """Not the physical_filter: a recertification changes which datasets a
+    filter resolves to without changing the filter, and keying on the filter
+    would then serve stale calibs forever.
     """
-    ids = coordinator.calib_backend().resolve(prepare_command())
+    ids = coordinator.CalibIds.of(butler_inputs.resolve_calibs("r_57", CALIB_TIME))
 
     # 3 detector-dimensioned types x 8, and 2 filter-dimensioned types x 8.
     assert len(ids.detector) == 3 * N_DETECTORS
@@ -103,9 +98,9 @@ def test_repeating_one_prepare_reuses_both_halves():
 
 
 def test_a_filter_change_reloads_only_the_filter_dependent_half():
-    """The same invariant the files backend has, and the reason the cache is
-    split: the ptc/linearizer/crosstalk datasets are dimensioned by detector
-    alone, so they resolve identically across filters and must not be re-read."""
+    """The reason the cache is split: the ptc/linearizer/crosstalk datasets are
+    dimensioned by detector alone, so they resolve identically across filters
+    and must not be re-read."""
     coordinator._ensure_calib(prepare_command("r_57"))
     detector = coordinator._DETECTOR_CALIB_CACHE[1]
 
@@ -131,19 +126,17 @@ def calibs_in_chain_runs() -> frozenset[str]:
     failing.
 
     Cached because it opens a Butler, and closed before returning for the same
-    fork-safety reason resolve() does it.
+    fork-safety reason everything in butler_inputs does it.
     """
-    from lsst.daf.butler import Butler, MissingDatasetTypeError
+    from lsst.daf.butler import MissingDatasetTypeError
 
-    backend = coordinator.ButlerCalibBackend
     required = [
         t
-        for t in backend.DETECTOR_TYPES + backend.FILTER_TYPES
-        if t not in backend.OPTIONAL_TYPES
+        for t in butler_inputs.DETECTOR_TYPES + butler_inputs.FILTER_TYPES
+        if t not in butler_inputs.OPTIONAL_TYPES
     ]
-    butler = Butler.from_config(coordinator.butler_repo(), writeable=False)
-    try:
-        flat = coordinator._flatten_collections(butler, coordinator.butler_collections())
+    with butler_inputs.open_butler() as butler:
+        flat = butler_inputs._flatten_collections(butler, butler_inputs.input_collections())
         runs = [
             info.name
             for info in butler.collections.query_info(flat)
@@ -165,12 +158,10 @@ def calibs_in_chain_runs() -> frozenset[str]:
                 # Not registered at all, which is a stronger form of absent.
                 continue
         return frozenset(present)
-    finally:
-        butler.close()
 
 
 def test_an_uncertified_era_falls_back_to_the_producer_run():
-    """The decision this backend turns on, pinned.
+    """The decision calib resolution turns on, pinned.
 
     pipetask passes its input collections unfiltered, RUN rows get a synthetic
     unbounded validity range, and find-first ranks by position in the chain with
@@ -180,75 +171,65 @@ def test_an_uncertified_era_falls_back_to_the_producer_run():
     service is allowed to give.
 
     If this ever starts raising or returning nothing *on a repo that chains its
-    producer runs*, someone has "fixed" the backend by filtering the chain to
+    producer runs*, someone has "fixed" resolution by filtering the chain to
     its CALIBRATION children: in such a repo that makes a 2020 lookup resolve
     nothing at all. The skip below is why that qualifier is there -- see
     calibs_in_chain_runs.
     """
-    backend = coordinator.ButlerCalibBackend
     required = frozenset(
         t
-        for t in backend.DETECTOR_TYPES + backend.FILTER_TYPES
-        if t not in backend.OPTIONAL_TYPES
+        for t in butler_inputs.DETECTOR_TYPES + butler_inputs.FILTER_TYPES
+        if t not in butler_inputs.OPTIONAL_TYPES
     )
     missing = required - calibs_in_chain_runs()
     if missing:
         pytest.skip(
-            f"{coordinator.butler_repo()!r} chains no RUN carrying "
+            f"{butler_inputs.input_butler()!r} chains no RUN carrying "
             f"{sorted(missing)}, so an uncertified lookup has no producer run "
             "to fall back to; needs a repo whose chain includes them"
         )
 
-    ids = coordinator.calib_backend().resolve(prepare_command(calib_time=UNCERTIFIED_TIME))
+    refs = butler_inputs.resolve_calibs("r_57", UNCERTIFIED_TIME)
 
-    assert len(ids.detector) == 3 * N_DETECTORS
-    assert len(ids.filtered) == 2 * N_DETECTORS
+    assert len(refs.detector) == 3 * N_DETECTORS
+    assert len(refs.filtered) == 2 * N_DETECTORS
 
 
-def test_a_resolve_leaves_no_butler_behind():
-    """Fork safety. The task forks eight cutout workers per push, and an
-    inherited live registry connection is unsupported even where it appears to
-    work -- so the Butler is per-resolve and closed, never cached.
-
-    Asserted rather than left to the `finally` being right, because the failure
-    mode is not an error: it is undefined behaviour in a forked child, which
-    looks like a flaky job.
-    """
-    backend = coordinator.calib_backend()
+def test_a_prepare_leaves_no_butler_behind(opened_butlers):
+    """Fork safety: every Butler a cold calib load opens -- the resolve and
+    both halves' reads -- is closed again before it returns, and none is kept
+    on the calibs it hands out."""
     calib, _ = coordinator._ensure_calib(prepare_command())
 
     from lsst.daf.butler import Butler
 
-    assert not any(isinstance(v, Butler) for v in vars(backend).values())
+    assert len(opened_butlers) == 3
+    assert all(record.closed for record in opened_butlers)
     assert not any(isinstance(v, Butler) for v in vars(calib.detector).values())
     assert not any(isinstance(v, Butler) for v in vars(calib.filtered).values())
 
 
-def test_a_malformed_calib_time_is_a_tagged_error():
+def test_a_malformed_calib_time_is_a_tagged_error(opened_butlers):
     """So the front-end can answer 400 rather than 500: it validates the shape
-    of this field but cannot parse it, having no astropy."""
+    of this field but cannot parse it, having no astropy. Raised before any
+    Butler opens, and as the type the coordinator's command loop tags."""
     with pytest.raises(coordinator.CalibTimeError, match="not a parseable time"):
-        coordinator._calib_timespan("halfway through tuesday")
+        butler_inputs.resolve_calibs("r_57", "halfway through tuesday")
+    assert opened_butlers == []
 
 
-def test_an_unknown_backend_names_the_valid_values(monkeypatch):
-    monkeypatch.setenv("DONUT_SERVER_CALIB_BACKEND", "bogus")
-    with pytest.raises(RuntimeError, match="'files'.*'butler'"):
-        coordinator.calib_backend()
-
-
-def test_the_butler_backend_requires_a_repo(monkeypatch):
-    monkeypatch.delenv("DONUT_SERVER_BUTLER_REPO", raising=False)
-    with pytest.raises(RuntimeError, match="DONUT_SERVER_BUTLER_REPO"):
-        coordinator.calib_backend().resolve(prepare_command())
+def test_the_input_repo_is_required(monkeypatch):
+    monkeypatch.delenv("DONUT_SERVER_INPUT_BUTLER", raising=False)
+    with pytest.raises(butler_inputs.ConfigError, match="DONUT_SERVER_INPUT_BUTLER"):
+        butler_inputs.resolve_calibs("r_57", CALIB_TIME)
 
 
 # ------------------------------------------------- the startup config check
 
 
 def test_check_passes_on_the_real_repo():
-    """The baseline for the three failure cases below: this repo is fine."""
-    coordinator.check_calib_config()
+    """The baseline for the two failure cases below: this repo is fine."""
+    butler_inputs.check()
 
 
 def test_a_mistyped_repo_path_is_a_fatal_config_error(monkeypatch):
@@ -263,9 +244,9 @@ def test_a_mistyped_repo_path_is_a_fatal_config_error(monkeypatch):
     one of them -- the suite ran against an alias (`/repo/main`) that the
     substitution left untouched, so this asserted that the *real* repo fails.
     """
-    monkeypatch.setenv("DONUT_SERVER_BUTLER_REPO", REPO.rstrip("/") + "-mistyped")
-    with pytest.raises(coordinator.CalibConfigError, match="not a usable butler repo"):
-        coordinator.check_calib_config()
+    monkeypatch.setenv("DONUT_SERVER_INPUT_BUTLER", REPO.rstrip("/") + "-mistyped")
+    with pytest.raises(coordinator.ConfigError, match="not a usable butler repo"):
+        butler_inputs.check()
 
 
 def test_collections_naming_nothing_are_a_fatal_config_error(monkeypatch):
@@ -277,25 +258,14 @@ def test_collections_naming_nothing_are_a_fatal_config_error(monkeypatch):
     branch stays reachable for a chain that exists and is empty, which this
     read-only repo has no way to offer.
     """
-    monkeypatch.setenv("DONUT_SERVER_BUTLER_COLLECTIONS", "LSSTCam/no-such-collection")
-    with pytest.raises(coordinator.CalibConfigError, match="cannot be resolved"):
-        coordinator.check_calib_config()
+    monkeypatch.setenv("DONUT_SERVER_INPUT_COLLECTIONS", "LSSTCam/no-such-collection")
+    with pytest.raises(coordinator.ConfigError, match="cannot be resolved"):
+        butler_inputs.check()
 
 
-def test_an_unknown_backend_is_a_fatal_config_error(monkeypatch):
-    """calib_backend()'s own RuntimeError, retagged: donutServer.py's banner
-    warns that an unknown backend will fail, and this is what makes it fatal
-    at startup rather than at the first /prepare."""
-    monkeypatch.setenv("DONUT_SERVER_CALIB_BACKEND", "bogus")
-    with pytest.raises(coordinator.CalibConfigError, match="'files'.*'butler'"):
-        coordinator.check_calib_config()
-
-
-def test_the_check_leaves_no_butler_behind():
+def test_the_check_leaves_no_butler_behind(opened_butlers):
     """Same fork-safety contract as a resolve: it runs before the hello, so a
-    Butler stashed on the backend would be live for every later fork."""
-    from lsst.daf.butler import Butler
-
-    backend = coordinator.calib_backend()
-    backend.check()
-    assert not any(isinstance(v, Butler) for v in vars(backend).values())
+    Butler left open would be live for every later fork."""
+    butler_inputs.check()
+    assert len(opened_butlers) == 1
+    assert all(record.closed for record in opened_butlers)

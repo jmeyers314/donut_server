@@ -61,13 +61,13 @@ its POSIX shared memory is kernel-backed with no mount to measure, so the check 
 
 ## Data
 
-Not in the repo (33 GB, git-ignored). Locate it yourself — each directory is found through its own
-environment variable, so the data need not live in the checkout:
+Calibs come from a butler repo — see [The input repo](#the-input-repo). The rest is not in the repo
+(28 GB, git-ignored). Locate it yourself — each directory is found through its own environment
+variable, so the data need not live in the checkout:
 
 | variable | needed by | size | contents |
 |---|---|---|---|
 | `DONUT_SERVER_RAW_DIR` | **client** | 5.1 G | real corner-sensor raws, overscan present, ISR-ready |
-| `DONUT_SERVER_CALIB_DIR` | server | 4.8 G | ptc/linearizer/crosstalk per detector; flats and intrinsic Zernikes per physical_filter |
 | `DONUT_SERVER_REFCAT_DIR` | server | 23 G | Gaia level-5 shards, resharded to level 7 at prepare time (or a butler collection — see below) |
 
 `DONUT_SERVER_RAW_DIR` is read by `client.py` alone (and `--raw-dir` overrides
@@ -88,7 +88,6 @@ the full result table including the per-donut stamps, plus two smaller tables an
 subdirectory of rendered PNGs — see [Diagnostic plots](#diagnostic-plots).
 
 ```zsh
-export DONUT_SERVER_CALIB_DIR=$PWD/calib
 export DONUT_SERVER_REFCAT_DIR=$PWD/ref_cat
 export DONUT_SERVER_RAW_DIR=$PWD/raw
 export DONUT_SERVER_STAMP_DIR=$PWD/stamps
@@ -96,45 +95,52 @@ export DONUT_SERVER_STAMP_DIR=$PWD/stamps
 
 Unset is a loud `RuntimeError` naming the variable, not a silent empty result — but only in the
 process that needs it. A server with no `DONUT_SERVER_RAW_DIR` starts and serves jobs normally,
-since it never opens an assembled raw. The calib and refcat trees are different: the coordinator
-checks both before it reports ready, so a missing one is a bring-up failure naming the variable
-rather than a server that looks healthy and 500s on every `/prepare`. Neither is wanted when a
-backend replaces it — `-b` needs no calib tree and `--refcat-collection` needs no shard
-directory. The
+since it never opens an assembled raw. The input repo and the refcat tree are different: the
+coordinator checks both before it reports ready, so a missing one is a bring-up failure naming the
+variable rather than a server that looks healthy and 500s on every `/prepare`. The shard directory
+is not wanted when a collection replaces it — `--refcat-collection` needs none. The
 data-dependent tests skip when unset, so `scons`/`pytest` still pass without the data — check the
 skip count.
 
-### Calibs from a butler repo instead
+### The input repo
 
-The calib loader is a backend, because the flat tree above cannot answer the question production
-needs answered: *which* calib was valid when this exposure was taken. Filenames carry no validity
-information, so the files path can only return whatever is on disk.
-
-**Naming a repo is what selects the butler backend**; with no repo, calibs come
-from the tree above:
+Calibs are resolved from a butler repo, which is **required**: it answers the question production
+needs answered, *which* calib was valid when this exposure was taken.
 
 ```zsh
-bin/donutServer.py -b LSSTCam                           # butler-resolved calibs
-bin/donutServer.py                                      # the flat FITS tree
+bin/donutServer.py -b LSSTCam
 ```
 
 | variable | flag | default | meaning |
 |---|---|---|---|
-| `DONUT_SERVER_BUTLER_REPO` | `-b`, `--butler-repo` | — | repo root or alias; giving it implies `=butler` |
-| `DONUT_SERVER_BUTLER_COLLECTIONS` | `-i`, `--butler-collections` | `LSSTCam/defaults` | comma-separated, highest priority first |
-| `DONUT_SERVER_CALIB_BACKEND` | — | `files` | `files` or `butler`; derived from the above, rarely set by hand |
+| `DONUT_SERVER_INPUT_BUTLER` | `-b`, `--input-butler` | — | repo root or alias; required |
+| `DONUT_SERVER_INPUT_COLLECTIONS` | `-i`, `--input` | `LSSTCam/defaults` | comma-separated, highest priority first |
 
-`-b`/`-i` are the short forms `donutClient.py` and `pipetask run` use for the
-same two things; `-j`/`-n` follow `pipetask run` too, for the process count and
-the cores one quantum may use. There is no `--calib-backend` flag: the repo is
-the only input the butler backend needs that the files one cannot use, so it
-carries the choice. `DONUT_SERVER_CALIB_BACKEND` remains the backend's own
-contract — the launcher derives it, and exporting it is how you pin a backend
-the flags cannot express.
+The names follow `pipetask run`: `-i, --input` is its flag for the same thing, and `-b` its short
+form for the repo (`--butler-config` there), with "input" leaving room for an output repo of its own.
+`-j`/`-n` follow `pipetask run` too, for the process count and the cores one quantum may use.
+
+Resolution is **offloaded to the butler** so it matches what `pipetask run` would have resolved for
+the same exposure and collection. The chain is flattened in order and passed *unfiltered*, with the
+exposure time as the timespan. One consequence looks like a bug and is not: a producer RUN early in
+the chain can satisfy a lookup that no CALIBRATION collection covers, because RUN rows get a
+synthetic unbounded validity range and find-first ranks purely by position. That is pipetask's own
+behavior — filtering the chain to its CALIBRATION children would make this service resolve
+*nothing* at times the pipeline resolves fine.
+
+**A flag is a way of setting its variable**, which is the only transport that
+reaches the coordinator children, so precedence is the usual
+**flag > exported > default**.
+
+No repo is an argparse error before the port is bound, rather than a server that comes up `ready`
+and then 500s on every prepare; the error names both the flag and the variable. That the repo
+*resolves* is not checked there — it would mean importing the stack into the web process — so the
+coordinator checks it at startup, before it reports ready. The startup banner names the repo and
+collections.
 
 ### The reference catalog from a butler collection instead
 
-Same shape, for the same reason, and **naming a collection is what selects it**:
+The reference catalog is still a choice of two, and **naming a collection is what selects it**:
 
 ```zsh
 bin/donutServer.py --refcat-collection u/jmeyers3/refcats/monster_20250219_aostrim_htm5
@@ -144,7 +150,7 @@ bin/donutServer.py                                      # the <htmid>.fits tree
 | variable | flag | default | meaning |
 |---|---|---|---|
 | `DONUT_SERVER_REFCAT_COLLECTION` | `--refcat-collection` | — | comma-separated, highest priority first; giving it implies `=butler` |
-| `DONUT_SERVER_REFCAT_REPO` | `--refcat-repo` | `DONUT_SERVER_BUTLER_REPO` | where to find that collection, when it is not the calib repo |
+| `DONUT_SERVER_REFCAT_REPO` | `--refcat-repo` | `DONUT_SERVER_INPUT_BUTLER` | where to find that collection, when it is not the input repo |
 | `DONUT_SERVER_REFCAT_BACKEND` | — | `files` | `files` or `butler`; derived from the above, rarely set by hand |
 | `DONUT_SERVER_REFCAT_DATASET_TYPE` | — | discovered | only needed if a collection holds more than one dataset type |
 
@@ -173,7 +179,7 @@ htm7**, with identical output. Finer wins because the envelope is tighter — 44
 rows at level 7 against 1.15M at level 5 for the same circle — not because the
 reads are fewer. Warm, which takes the filesystem out of it, the order is the
 same (1.25 / 2.10 / 1.40 / 0.73 s), so this is not a GPFS artefact. The default
-is still `files` because it needs no repo.
+is still `files`.
 
 That is one exposure, and one exposure cannot show the other half of the
 question: a dither reads only the source shards the previous pointing did not
@@ -188,35 +194,6 @@ A restart does not empty the OS page cache, though, and on a networked
 filesystem evicting that is not enough for a cold read: at SLAC
 `/sdf/data/rubin`, refcats included, is wekafs, and a re-read after
 `posix_fadvise(DONTNEED)` came back as fast as a warm one.
-
-**A flag is a way of setting its variable**, which is the only transport that
-reaches the coordinator children, so precedence is the usual
-**flag > exported > default**. Passing `-b` therefore selects the butler backend
-even against an exported `DONUT_SERVER_CALIB_BACKEND=files`; a repo that arrives
-through the *environment* only defaults the backend, so an exported `=files` can
-still pin the files path while a repo stays exported for another run.
-
-Two shapes are argparse errors before the port is bound, rather than a server
-that comes up `ready` and then 500s on every prepare: collections with no repo
-(they would be silently ignored), and `=butler` with no repo to resolve from.
-Each error names whichever source it came from, flag or variable. That the repo
-*resolves* is not checked there — it would mean importing the stack into the web
-process — so the coordinator checks it at the first resolve. The startup banner
-names the calib source either way.
-
-`DONUT_SERVER_CALIB_DIR` is required only under `files`, which is why it stays the default: the tests
-and a laptop checkout need no repo, no registry and nothing of the stack beyond `afw`/`ip_isr`.
-
-Under `butler`, resolution is **offloaded to the butler** so it matches what `pipetask run` would
-have resolved for the same exposure and collection. The chain is flattened in order and passed
-*unfiltered*, with the exposure time as the timespan. One consequence looks like a bug and is not:
-a producer RUN early in the chain can satisfy a lookup that no CALIBRATION collection covers, because
-RUN rows get a synthetic unbounded validity range and find-first ranks purely by position. That is
-pipetask's own behaviour — filtering the chain to its CALIBRATION children would make this service
-resolve *nothing* at times the pipeline resolves fine.
-
-Both backends agree on the local data: same detectors, same `intrinsicZernikes` coverage, flats
-identical pixel-for-pixel. If they ever diverge, one of the two trees is stale.
 
 **These files are never pruned, and at a 30 s cadence they arrive at ~2.0 GB/hour** (16.7 MB a job,
 measured on the r_57 exposure below — the in-memory columns are ~21 MB and parquet compresses). With
@@ -279,9 +256,8 @@ The calib guard is itself split: a *filter* change reloads only the flats and in
 (`filter_reused: false`), while the PTCs, linearizers and crosstalk — dimensioned by detector alone —
 are loaded once per process and stay (`detector_reused: true`).
 
-Each half is keyed on the *identity* the backend reports for it, not on the filter: under `butler`
-that is the set of resolved dataset ids, so a recertification invalidates the half it actually
-changed. Every prepare re-resolves (cheap, and reported as `resolve_s`) because the resolve is what
+Each half is keyed on the set of dataset ids it resolved to, not on the filter, so a
+recertification invalidates the half it actually changed. Every prepare re-resolves (cheap, and reported as `resolve_s`) because the resolve is what
 produces the key — but a hit then reads no pixels.
 
 ### Three sharp edges
@@ -562,17 +538,19 @@ ordinary state for the ~17 s after a job reports DONE, exactly as `/result/<job_
 ## Verification
 
 ```zsh
-python -m pytest tests/ -q                      # 294 tests; the butler-backend 14
-                                                # skip unless DONUT_SERVER_BUTLER_REPO is set,
-                                                # and the RUN-fallback one also needs a repo
+python -m pytest tests/ -q                      # 353 tests; the 22 calib and prepared-
+                                                # cache ones skip unless
+                                                # DONUT_SERVER_INPUT_BUTLER is set, the 23
+                                                # butler-refcat ones unless
+                                                # DONUT_SERVER_REFCAT_COLLECTION is too, and
+                                                # the RUN-fallback one also needs a repo
                                                 # whose chain includes the producer runs
 scons                                           # same suite, but sconsUtils rebuilds the
                                                 # environment from an allowlist -- a
                                                 # DONUT_SERVER_* variable missing from
                                                 # tests/SConscript does not reach pytest
 python -m lsst.ts.donut_server.coordinator      # full prepare -> push, no FastAPI
-bin/donutServer.py                              # then, in another shell:
-                                                # (-b <repo> for butler-resolved calibs)
+bin/donutServer.py -b <repo>                    # then, in another shell:
 bin/donutClient.py --visit 2026071300478 --wait 60
 bin/donutClient.py --visit 2026071300478 --wait 60 --images   # also saves the stamps
 bin/donutClient.py --visit 2026071300478 --wait 60 -c maxFitScatter=2.0
@@ -672,10 +650,12 @@ path, so any movement here means import order or thread clamping regressed:
   `reused: true` and ~0 s on a repeat. `calib` must stay `reused: true` across an override-only
   change — if it reloads, the two guards have been folded together
 - prepare `calib`: a *filter* change must report `detector_reused: true` and `filter_reused: false`.
-  If both go false, the two calib halves have been folded back together. Holds under either backend —
-  the detector half's datasets do not depend on the filter, so the butler resolves it to the same ids
+  If both go false, the two calib halves have been folded back together. The detector half's
+  datasets do not depend on the filter, so the butler resolves it to the same ids
 - `n_input_datasets: 208`
-- **63 donut rows** across 8 detectors, 28/29 groups fit
+- **63 donut rows** across 8 detectors, 28/29 groups fit, with the calibs the old flat tree held.
+  `/repo/main`'s `LSSTCam/defaults` resolves different calibs at this exposure's time and gives
+  62 rows, 28/28, so compare runs against the same repo
 - `donut_id` values are Gaia source ids (e.g. `6761235373898405888`) — the quickest confirmation the
   refcat path ran rather than a blind fallback, as is the *absence* of the "No reference catalog
   shards provided" warning

@@ -1,8 +1,8 @@
 """The butler refcat backend: discovery, bulk resolution, and the reshard.
 
 Needs a repo and a collection, so the whole module skips without both -- the
-same convention test_calib_backend_butler.py uses, and it pins itself to
-`butler` for the same reason that one does.
+same convention test_calib_backend_butler.py uses -- and it pins itself to
+`butler`, so an exported DONUT_SERVER_REFCAT_BACKEND=files cannot retarget it.
 
 The three collections this was written against hold the same stars sharded three
 ways:
@@ -35,12 +35,12 @@ from lsst.meas.algorithms.loadReferenceObjects import (
 from lsst.sphgeom import HtmPixelization
 
 REPO = os.environ.get("DONUT_SERVER_REFCAT_REPO") or os.environ.get(
-    "DONUT_SERVER_BUTLER_REPO", ""
+    "DONUT_SERVER_INPUT_BUTLER", ""
 )
 COLLECTION = os.environ.get("DONUT_SERVER_REFCAT_COLLECTION", "")
 NO_BUTLER_REFCAT = (
     f"needs DONUT_SERVER_REFCAT_COLLECTION (got {COLLECTION!r}) and a repo in "
-    f"DONUT_SERVER_REFCAT_REPO or DONUT_SERVER_BUTLER_REPO (got {REPO!r})"
+    f"DONUT_SERVER_REFCAT_REPO or DONUT_SERVER_INPUT_BUTLER (got {REPO!r})"
 )
 
 pytestmark = pytest.mark.skipif(not (REPO and COLLECTION), reason=NO_BUTLER_REFCAT)
@@ -153,17 +153,17 @@ def test_check_reports_a_collection_that_is_not_there(monkeypatch):
 
 
 def test_a_missing_collection_is_a_fatal_startup_error(monkeypatch):
-    """coordinator retags every refcat config failure as CalibConfigError, which
+    """coordinator retags every refcat config failure as ConfigError, which
     is what the front-end treats as non-retryable -- so a mistyped collection
     takes the server down at bring-up instead of 500ing every /prepare."""
     monkeypatch.setenv("DONUT_SERVER_REFCAT_COLLECTION", "u/nobody/not-a-collection")
-    with pytest.raises(coordinator.CalibConfigError, match="cannot be resolved from repo"):
+    with pytest.raises(coordinator.ConfigError, match="cannot be resolved from repo"):
         coordinator.check_refcat_config()
 
 
 def test_an_unknown_backend_is_a_fatal_startup_error(monkeypatch):
     monkeypatch.setenv("DONUT_SERVER_REFCAT_BACKEND", "bogus")
-    with pytest.raises(coordinator.CalibConfigError, match="valid values are 'files'"):
+    with pytest.raises(coordinator.ConfigError, match="valid values are 'files'"):
         coordinator.check_refcat_config()
 
 

@@ -27,20 +27,43 @@ Scratch list, arbitrary order.
       hook counts sensors under its own `flock`, but pointing a producer at a
       directory that is still filling is the BTS scenario to remember.
 
-- [ ] **Make the calib backend exclusively butler** — drop `raw/` and `calib/`
-      and the `files` backend with them: `DONUT_SERVER_CALIB_DIR`,
-      `DONUT_SERVER_RAW_DIR`, and the flat-tree loader. Now unblocked by having
-      scripts and procedures for extracting just the parts of a repo we need.
+- [x] **Make the calib backend exclusively butler** — the `files` backend,
+      `DONUT_SERVER_CALIB_DIR` and the flat-tree loader are gone; calibs come
+      from the input repo (`butler_inputs.py`), which `-b` now requires. The
+      `raw/` half of the original item is split out below, since it is the
+      producer path rather than a server backend.
 
-      Removes the two-backends-must-agree burden, and with it the flat tree's
-      inability to answer the question production actually asks: *which* calib
-      was valid when this exposure was taken.
+- [ ] **Retire `raw/` and `DONUT_SERVER_RAW_DIR`** — the assembled-raw tree
+      only the producer side reads: `client.resolve_from_files` and the
+      `discover_exposures` loader behind `donutClient.py` without `--butler`,
+      the coordinator's standalone smoke test (`coordinator.py` `__main__`),
+      `test_client_discovery.py`, `test_exposure_codec.py`, and
+      `test_refcat_store.py`'s corner-reach test. `tests/test_daq.py`'s
+      bit-for-bit reference tree does not go with it, and needs somewhere to
+      live either way. See the test-data item below.
 
-      `DONUT_SERVER_RAW_DIR` has two unrelated consumers, and this only
-      removes one. The producer path (`client.resolve_from_files` and the
-      `discover_exposures`/`resolve_exposure` loader) goes with the `files`
-      backend; `tests/test_daq.py`'s bit-for-bit reference tree does not, and
-      needs somewhere to live either way. See the test-data item below.
+- [ ] **Bulk calib resolution** — every prepare resolves the calibs again,
+      with one `find_dataset` per (type, detector): 40 calls, ~0.26 s per
+      exposure on production, the largest single cost in a prepare there
+      (the refcat averaged ~0.09 s on the htm7 bench). One query per type, as the refcat side does, might cut it to tens
+      of ms, but whether the butler can do a find-first calibration lookup at
+      an instant in one query is unverified, and pipetask's own per-quantum
+      path raises `NotImplementedError` for this task (see
+      `butler_inputs._find`). Resolving on every prepare is not the thing to
+      drop: it is what lets a chain edit take effect without a restart.
+
+- [ ] **An output repo** — results go nowhere but the reply and
+      `DONUT_SERVER_STAMP_DIR` today. If they should also land in a (likely
+      networked) repo, make it its own setting, separate from the input repo:
+      write in the deferred step after the reply, as the stamps are
+      (`_run_deferred`), so a slow registry never adds to Zernike latency; and
+      open and close a butler per write, for the same fork-safety reason as
+      the input side. The output repo also needs the visit and detector
+      records for the results' dataIds.
+
+- [ ] **American spelling** — prose added since 2026-12-10 is American; the
+      older comments, docstrings and docs are still British. One pass, like the
+      `pathlib` item.
 
 - [x] **Try other HTM shard levels for the refcat** — measured, with
       `--refcat-collection .../monster_20250219_aostrim_htm{5,6,7}` and the
@@ -121,7 +144,7 @@ Scratch list, arbitrary order.
       whether a `/push` of replayed pixels should be rejected rather than
       silently left unsubstituted.
 
-      Interacts with the butler-only item above, which deletes `raw/` and
+      Interacts with the `raw/` item above, which deletes `raw/` and
       `resolve_from_files` — the push producer path is what makes this
       asymmetric in the first place.
 
@@ -182,9 +205,8 @@ Scratch list, arbitrary order.
       6.3 GB today. If the variety is to mean anything, make it deliberate:
       the replay tree happens to hold `cwfs`, `acq`, `science` and `dark`
       across four filters, and nothing reference-checks any of them but the
-      one. `test_calib_backend_butler.py` skips ten-plus tests for want of
-      `DONUT_SERVER_BUTLER_REPO`, which the butler-only item above will make
-      mandatory, so that belongs in the same set.
+      one. The calib tests now need `DONUT_SERVER_INPUT_BUTLER` and skip
+      without it, so a small repo belongs in the same set.
 
 - [ ] **`pathlib` instead of `os.path`** — repo-wide, in one pass rather than
       file by file, since half-converted path handling is worse than either.

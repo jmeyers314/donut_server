@@ -21,16 +21,14 @@ required that calibs be *copied* per entry, only that a `job_id` resolve to the
 exact config it was prepared against, which a lookup off its own prepare command
 gives exactly.
 
-Where the calibs come from is a backend: `FilesCalibBackend` reads flat FITS out
-of `DONUT_SERVER_CALIB_DIR` (the default, and what the tests use -- it needs no
-repo), and `ButlerCalibBackend` resolves them from a real repo the way
-`pipetask run` would. The backend answers an *identity* per half, and that
-identity is what the two caches are keyed on, so a recertification that changes
-which datasets a filter resolves to invalidates the right half by itself.
+The calibs are resolved from the input repo by `butler_inputs.py`, the way
+`pipetask run` would resolve them. Each half is keyed on the dataset ids it
+resolved to, so a recertification that changes which datasets a filter resolves
+to invalidates the right half by itself.
 
-The reference catalog has backends of its own, in `refcat_store.py` and selected
-the same way: `<htmid>.fits` files under `DONUT_SERVER_REFCAT_DIR` (the default)
-or a butler collection named by `DONUT_SERVER_REFCAT_COLLECTION`. Nothing here
+The reference catalog has backends of its own, in `refcat_store.py`:
+`<htmid>.fits` files under `DONUT_SERVER_REFCAT_DIR` (the default) or a butler
+collection named by `DONUT_SERVER_REFCAT_COLLECTION`. Nothing here
 depends on which, or on the HTM level the shards arrive at -- the store hands out
 level-7 catalogs either way, and the only place the level is visible is the
 push-time coverage check, which asks the store what level its ids are.
@@ -62,12 +60,10 @@ from __future__ import annotations
 from lsst.ts.donut_server import clamp_threads  # isort: skip
 
 import gc
-import glob
 import io
 import logging
 import multiprocessing as mp
 import os
-import re
 import threading
 import time
 from collections import OrderedDict
@@ -76,9 +72,6 @@ from multiprocessing import shared_memory
 from typing import Any, NamedTuple
 
 import pyarrow.parquet
-
-import lsst.afw.image as afwImage
-import lsst.ip.isr as ipIsr
 
 # Imported at module scope, never lazily inside a worker: every one of these
 # must be fully resident before the first fork.
@@ -95,14 +88,16 @@ from lsst.ts.donut_server import daq
 from lsst.ts.donut_server import replay
 from lsst.ts.donut_server import logtail
 from lsst.ts.donut_server import refcat_store
+from lsst.ts.donut_server import butler_inputs
+# Re-exported: the command loop tags CalibTimeError for a 400, bring-up treats
+# ConfigError as fatal, and both are raised from butler_inputs.
+from lsst.ts.donut_server.butler_inputs import CalibTimeError, ConfigError, INSTRUMENT
 from lsst.daf.butler import (
-    Butler,
     DataCoordinate,
     DatasetRef,
     DatasetType,
     DimensionUniverse,
     Quantum,
-    Timespan,
 )
 from lsst.daf.butler.formatters.parquet import arrow_to_astropy, astropy_to_arrow
 from lsst.pipe.base import QuantumContext
@@ -136,83 +131,15 @@ def _num_workers() -> int:
 NUM_WORKERS = _num_workers()
 
 
-def calib_dir() -> str:
-    """The calib directory, located by the caller's environment.
-
-    Resolved per call rather than at import so that importing this module needs
-    no data -- test_result_serialization drives the parquet path with a synthetic
-    table and no calibs at all.
-    """
-    d = os.environ.get("DONUT_SERVER_CALIB_DIR")
-    if not d:
-        raise RuntimeError(
-            "DONUT_SERVER_CALIB_DIR is not set; point it at the directory "
-            "holding ptc_*.fits, linearizer_*.fits, flat_*.fits (see README). "
-            "Required only under DONUT_SERVER_CALIB_BACKEND=files (the default)."
-        )
-    return d
-
-
-# The eight corner wavefront sensors, id -> full_name. SW0 is extra-focal, SW1
-# intra-focal. Verified against the `detector` dimension records in LSSTCam;
-# scripts/export_blitz_repo.py has the same id list under the name
-# CORNER_DETECTORS, but scripts/ is not on the package path so this is a
-# deliberate second copy rather than an import.
-#
-# The files backend does not use this -- it discovers ids from the ptc_*.fits
-# filenames, which is authoritative for a tree that might hold a subset. The
-# butler backend has no files to glob, so the focal plane has to be named.
-CORNER_DETECTOR_NAMES = {
-    191: "R00_SW0",
-    192: "R00_SW1",
-    195: "R04_SW0",
-    196: "R04_SW1",
-    199: "R40_SW0",
-    200: "R40_SW1",
-    203: "R44_SW0",
-    204: "R44_SW1",
-}
-CORNER_DETECTORS = tuple(CORNER_DETECTOR_NAMES)
-
-
-def butler_repo() -> str:
-    """The butler repo for the `butler` calib backend, from the environment."""
-    d = os.environ.get("DONUT_SERVER_BUTLER_REPO")
-    if not d:
-        raise RuntimeError(
-            "DONUT_SERVER_BUTLER_REPO is not set, but "
-            "DONUT_SERVER_CALIB_BACKEND=butler requires it; point it at a "
-            "butler repo root or an alias (see README)."
-        )
-    return d
-
-
-def butler_collections() -> list[str]:
-    """The input collections to resolve calibs from, highest priority first.
-
-    Comma-separated, defaulting to the same `LSSTCam/defaults` that
-    client.py's --collections and scripts/export_blitz_repo.py use. Passed to
-    the butler *unfiltered* -- see ButlerCalibBackend on why the chain is not
-    reduced to its CALIBRATION children.
-    """
-    raw = os.environ.get("DONUT_SERVER_BUTLER_COLLECTIONS") or "LSSTCam/defaults"
-    names = [part.strip() for part in raw.split(",") if part.strip()]
-    if not names:
-        raise RuntimeError(
-            f"DONUT_SERVER_BUTLER_COLLECTIONS is set to {raw!r}, which names no "
-            "collections; unset it for the default (LSSTCam/defaults)."
-        )
-    return names
-
-
 def stamp_dir() -> str:
     """Where the image-bearing result tables are written.
 
-    Required, and resolved per call, for the same two reasons as calib_dir():
-    an unset data directory is a loud error rather than a silent empty result,
-    and importing this module must need no data.
+    Required, and resolved per call: an unset directory is a loud error rather
+    than a silent empty result, and importing this module must need no data --
+    test_result_serialization drives the parquet path with a synthetic table and
+    no data at all.
 
-    Unlike the other three directories this one is an *output*, so the failure
+    Unlike the data directories this one is an *output*, so the failure
     it guards against is different: the write happens after the push has already
     been answered, where a raise reaches nobody. _build_entry calls this so the
     error surfaces on /prepare instead.
@@ -231,10 +158,6 @@ def stamp_dir() -> str:
 # the Zernikes, are ~214 KB as parquet and are what the client waits for. The
 # images are written to stamp_dir() after that reply -- see _DEFERRED.
 IMAGE_COLUMNS = ("stamp", "wf_img", "model_img")
-
-# Nothing here validates the instrument against a real Registry, and the blitz
-# task never uses it functionally (its real visit id comes off the raw header).
-INSTRUMENT = "LSSTCam"
 
 # Arbitrary; no real collection is involved.
 RUN = "donut_server"
@@ -289,11 +212,9 @@ class PrepareKey(NamedTuple):
     task: tuple
     physical_filter: str
     refcat: frozenset
-    # Part of the key because it selects calibs: under the butler backend two
-    # prepares at different times can resolve to different datasets, and sharing
-    # one entry between them would be the silent wrong-config run this cache
-    # exists to prevent. Under files it never changes the calibs, so it only
-    # costs key-space -- which is the right way round for a correctness guard.
+    # Part of the key because it selects calibs: two prepares at different times
+    # can resolve to different datasets, and sharing one entry between them would
+    # be the silent wrong-config run this cache exists to prevent.
     calib_time: str
 
 
@@ -326,7 +247,7 @@ _PREPARED_CACHE: "OrderedDict[PrepareKey, PreparedEntry]" = OrderedDict()
 
 # Calibs are cached apart from _PREPARED_CACHE because they depend only on the
 # filter: sharing one composite key would make a slew that shifts the refcat
-# shard set reload every FITS file in calib_dir(). They are then cached in two
+# shard set re-read every calib. They are then cached in two
 # pieces, because "only the filter" overstates it for three of the five types --
 # the PTCs, linearizers and crosstalk depend on nothing in /prepare at all, and
 # folding them in made a filter change re-read bytes that had not changed --
@@ -335,16 +256,14 @@ _PREPARED_CACHE: "OrderedDict[PrepareKey, PreparedEntry]" = OrderedDict()
 #
 # So the filter-independent half gets a single slot: it is the small half by
 # memory and is identical across filters, so a second slot would buy nothing a
-# first does not. `(identity, DetectorCalibs)` -- the identity is the backend's,
-# and the slot is replaced when it changes, which under the files backend is
-# never (a fixed calib_dir() cannot vary) and under the butler backend means a
-# recertification. None until the first prepare builds it.
+# first does not. `(identity, DetectorCalibs)` -- the identity is the set of
+# dataset ids this half resolved to, and the slot is replaced when it changes,
+# which means a recertification. None until the first prepare builds it.
 _DETECTOR_CALIB_CACHE: "tuple[Any, DetectorCalibs] | None" = None
 
 # The filter-dependent half, on the same insertion-order-is-LRU idiom as
-# _PREPARED_CACHE. Keyed on the backend's identity for this half, which under
-# the files backend *is* the physical_filter string. This is the bulk of the
-# calib memory, and so what CALIB_CACHE_CAP actually bounds.
+# _PREPARED_CACHE. Keyed on the dataset ids this half resolved to. This is the
+# bulk of the calib memory, and so what CALIB_CACHE_CAP actually bounds.
 _FILTER_CALIB_CACHE: "OrderedDict[Any, FilterCalibs]" = OrderedDict()
 
 # The prepare command that built each still-known key, kept forever (never
@@ -377,35 +296,6 @@ class ConfigOverrideError(RuntimeError):
     A distinct type so the front-end can answer 400 rather than 500 for operator
     error. Only `str(exc)` crosses the Pipe, so without this the alternative is
     sniffing AttributeError / FieldValidationError / SyntaxError text.
-    """
-
-
-class CalibTimeError(RuntimeError):
-    """The supplied `calib_time` could not be parsed.
-
-    A distinct type for the same reason as ConfigOverrideError: operator error
-    deserves a 400, and the front-end sees only `str(exc)`. The front-end cannot
-    validate this itself -- parsing needs astropy, which it deliberately does
-    not import -- so shape validation there and parse validation here is the
-    split, and this is how the second half reports.
-    """
-
-
-class CalibConfigError(RuntimeError):
-    """A configured data backend cannot work, whatever the request.
-
-    Named for the calibs, which is where it started, but `check_refcat_config`
-    raises it too: the two failures are the same failure -- an operator typo in a
-    path or a collection name -- and the front-end's response to either is the
-    same, so a second exception type would only make `Coord._bring_up` catch
-    both.
-
-    Raised only from the startup checks, before the hello, and distinct from
-    the two above because it is not about one request: a mistyped repo path or a
-    collection chain that names nothing is wrong for every /prepare that will
-    ever arrive, so there is no child a restart could produce that would behave
-    differently. The front-end answers it by refusing to retry and taking the
-    server down -- see Coord._bring_up.
     """
 
 
@@ -617,9 +507,9 @@ def _prepare_key(command: dict) -> PrepareKey:
 
     `physical_filter` and `calib_time` are subscripted, not `.get`: a caller that
     still sends the old `band` field, or no time at all, fails here loudly rather
-    than keying the cache on None and only failing later on a
-    `flat_<det>_None.fits` that does not exist, or on a butler lookup that
-    quietly excludes every calibration collection.
+    than keying the cache on None and only failing later, on a butler lookup for
+    physical_filter None or on one that quietly excludes every calibration
+    collection.
     """
     task_key = override_key(command.get("config_overrides"))
     refcat_key = frozenset(
@@ -631,17 +521,16 @@ def _prepare_key(command: dict) -> PrepareKey:
 
 
 def _ensure_detector_calibs(
-    backend, ids: "CalibIds"
+    ids: "CalibIds", refs: butler_inputs.CalibRefs
 ) -> tuple["DetectorCalibs", bool, float]:
     """Get-or-build the filter-independent calibs for `ids`, with whether they
     were reused and the seconds spent building.
 
-    One slot, keyed on the backend's identity for this half -- i.e. an LRU of
-    size 1. Under files that identity is a constant, so this loads exactly once
-    per process as it always has; under the butler a recertification changes the
-    UUID set and replaces the slot. The slot is the small half by memory and the
-    one that is identical across filters, so a second slot would buy nothing a
-    first does not.
+    One slot, keyed on the dataset ids this half resolved to -- i.e. an LRU of
+    size 1. A recertification changes the id set and replaces the slot; nothing
+    else does, so in practice this loads once per process. The slot is the small
+    half by memory and the one that is identical across filters, so a second
+    slot would buy nothing a first does not.
 
     Assignment happens only after the load returns, so a failed load leaves the
     previous entry cached and the next prepare retries rather than serving a
@@ -651,7 +540,7 @@ def _ensure_detector_calibs(
         return _DETECTOR_CALIB_CACHE[1], True, 0.0
 
     t0 = time.monotonic()
-    detector = backend.load_detector(ids)
+    detector = _build_detector_calibs(refs.detector)
     elapsed_s = time.monotonic() - t0
     if _DETECTOR_CALIB_CACHE is not None:
         _log.info("calib-cache: detector-half identity changed, replacing the slot")
@@ -660,17 +549,12 @@ def _ensure_detector_calibs(
 
 
 def _ensure_filter_calibs(
-    backend, ids: "CalibIds", detector: "DetectorCalibs"
+    ids: "CalibIds", refs: butler_inputs.CalibRefs, physical_filter: str
 ) -> tuple["FilterCalibs", bool, float]:
     """Get-or-build the filter-dependent calibs for `ids`, with whether they
     were reused and the seconds spent building.
 
-    Keyed on the backend's identity for this half, which under files *is* the
-    physical_filter string and under the butler is the resolved UUID set.
-
-    `detector` is required rather than resolved here so the two halves cannot be
-    loaded in the wrong order: the flats are keyed by detector name, which on
-    the files path only the ptc headers know.
+    Keyed on the dataset ids this half resolved to, not on the filter string.
 
     Evicts past CALIB_CACHE_CAP, oldest first. Insertion happens only after the
     load returns, so a failed load leaves the previous filters cached."""
@@ -680,7 +564,7 @@ def _ensure_filter_calibs(
         return filtered, True, 0.0
 
     t0 = time.monotonic()
-    filtered = backend.load_filter(ids, detector)
+    filtered = _build_filter_calibs(refs.filtered, physical_filter)
     elapsed_s = time.monotonic() - t0
     _FILTER_CALIB_CACHE[ids.filtered] = filtered
     while len(_FILTER_CALIB_CACHE) > CALIB_CACHE_CAP:
@@ -699,7 +583,7 @@ def _ensure_calib(command: dict) -> tuple["CalibSet", dict]:
     placeholders.
 
     Resolution runs on every call, before either cache is consulted, because it
-    is what *produces* the cache keys: asking the backend which datasets this
+    is what *produces* the cache keys: asking the butler which datasets this
     command means is the only way to know whether what is cached still answers
     it. It is deliberately cheap and reads no pixels, so a hit pays the question
     and not the answer.
@@ -708,14 +592,15 @@ def _ensure_calib(command: dict) -> tuple["CalibSet", dict]:
     was: the per-half flags are what distinguish "a filter change reloaded the
     flats" from "a cold start reloaded everything".
     """
-    backend = calib_backend()
+    physical_filter = command["physical_filter"]
 
     t0 = time.monotonic()
-    ids = backend.resolve(command)
+    refs = butler_inputs.resolve_calibs(physical_filter, command["calib_time"])
+    ids = CalibIds.of(refs)
     resolve_s = time.monotonic() - t0
 
-    detector, detector_reused, detector_s = _ensure_detector_calibs(backend, ids)
-    filtered, filter_reused, filter_s = _ensure_filter_calibs(backend, ids, detector)
+    detector, detector_reused, detector_s = _ensure_detector_calibs(ids, refs)
+    filtered, filter_reused, filter_s = _ensure_filter_calibs(ids, refs, physical_filter)
     calib = CalibSet(detector=detector, filtered=filtered)
     return calib, {
         "reused": detector_reused and filter_reused,
@@ -723,7 +608,6 @@ def _ensure_calib(command: dict) -> tuple["CalibSet", dict]:
         "filter_reused": filter_reused,
         "elapsed_s": detector_s + filter_s,
         "resolve_s": resolve_s,
-        "backend": backend.name,
         "n_detectors": len(calib.detector_ids),
         "n_intrinsic_zernikes": len(calib.intrinsic_zernikes_by_name),
         "physical_filter": calib.physical_filter,
@@ -739,9 +623,9 @@ def _activate_entry(entry: "PreparedEntry", command: dict) -> dict:
     switches the live config -- a fresh prepare, a cache-hit prepare, or a
     push-time reload -- goes through here and cannot leave them half-updated.
     It is also the only caller of `_ensure_calib`, so one prepare resolves the
-    calibs exactly once: resolution is a round trip to the registry under the
-    butler backend, and doing it both here and in `ensure_prepared` would double
-    every prepare's registry traffic to reach the same answer.
+    calibs exactly once: resolution is a round trip to the registry, and doing
+    it both here and in `ensure_prepared` would double every prepare's registry
+    traffic to reach the same answer.
 
     `command` is the prepare command this activation is for -- the live one on a
     prepare, or the entry's original on a push-time reload. Which it is does not
@@ -981,14 +865,9 @@ class DetectorCalibs:
     Nothing in /prepare selects these, so they are loaded once and kept -- see
     `_DETECTOR_CALIB_CACHE`. `build_quantum_context` puts exactly these three on
     `detector_did`, which is where the split line comes from.
-
-    `names_by_id` is the id->name mapping the ptc headers established while
-    loading. The filter-dependent half needs it -- flats are named by id on disk
-    but keyed by name in memory -- and this is the only place it is known.
     """
 
     detector_ids: list
-    names_by_id: dict
     ptc_by_name: dict
     linearizer_by_name: dict
     crosstalk_by_name: dict
@@ -1004,8 +883,8 @@ class FilterCalibs:
     reads both labels off the exposure's FilterLabel, so there is no band field
     here to keep consistent with anything.
 
-    intrinsic_zernikes_by_name is partial: a detector missing that file simply
-    has no entry (mirrors the real Butler connection's minimum=0).
+    intrinsic_zernikes_by_name is partial: a detector with no such dataset
+    simply has no entry (mirrors the real Butler connection's minimum=0).
     """
 
     physical_filter: str
@@ -1055,423 +934,52 @@ class CalibSet(NamedTuple):
         return self.filtered.intrinsic_zernikes_by_name
 
 
-def _discover_detector_ids(calib_dir: str) -> list:
-    """Authoritative detector-id list: every id with a ptc_*.fits file."""
-    ids = []
-    for path in sorted(glob.glob(os.path.join(calib_dir, "ptc_*.fits"))):
-        m = re.fullmatch(r"ptc_(\d+)\.fits", os.path.basename(path))
-        if m:
-            ids.append(int(m.group(1)))
-    if not ids:
-        raise RuntimeError(f"No ptc_*.fits calib files found in {calib_dir!r}")
-    return ids
-
-
-def _build_detector_calibs() -> DetectorCalibs:
-    """Load the filter-independent calibs fresh from disk. Always builds --
-    `_ensure_detector_calibs` is where reuse is decided and where the load is
-    timed, so this need not guard or time itself.
-
-    Also where the detector-id list is established, since it comes from the
-    ptc_*.fits filenames and so is itself filter-independent."""
-    calibs = calib_dir()
-    detector_ids = _discover_detector_ids(calibs)
-
-    names_by_id: dict = {}
-    ptc_by_name: dict = {}
-    linearizer_by_name: dict = {}
-    crosstalk_by_name: dict = {}
-
-    for det_id in detector_ids:
-        # Detector name comes off the calib object itself (._detectorName) --
-        # no separate id->name table needed.
-        ptc = ipIsr.PhotonTransferCurveDataset.readFits(
-            os.path.join(calibs, f"ptc_{det_id}.fits")
-        )
-        name = ptc._detectorName
-        names_by_id[det_id] = name
-        ptc_by_name[name] = ptc
-        linearizer_by_name[name] = ipIsr.Linearizer.readFits(
-            os.path.join(calibs, f"linearizer_{det_id}.fits")
-        )
-        crosstalk_by_name[name] = ipIsr.CrosstalkCalib.readFits(
-            os.path.join(calibs, f"crosstalk_{det_id}.fits")
-        )
-
+def _build_detector_calibs(refs: tuple[butler_inputs.CalibRef, ...]) -> DetectorCalibs:
+    """Load the filter-independent calibs for already-resolved refs. Always
+    builds -- `_ensure_detector_calibs` is where reuse is decided and where the
+    load is timed, so this need not guard or time itself."""
+    by_type = butler_inputs.get_calibs(refs)
     return DetectorCalibs(
-        detector_ids=detector_ids,
-        names_by_id=names_by_id,
-        ptc_by_name=ptc_by_name,
-        linearizer_by_name=linearizer_by_name,
-        crosstalk_by_name=crosstalk_by_name,
+        detector_ids=sorted(butler_inputs.CORNER_DETECTORS),
+        ptc_by_name=by_type["ptc"],
+        linearizer_by_name=by_type["linearizer"],
+        crosstalk_by_name=by_type["crosstalk"],
     )
 
 
 def _build_filter_calibs(
-    physical_filter: str, detector: DetectorCalibs
+    refs: tuple[butler_inputs.CalibRef, ...], physical_filter: str
 ) -> FilterCalibs:
-    """Load the filter-dependent calibs for `physical_filter` fresh from disk.
-
-    Takes `detector` only for its `names_by_id`: the flats are named by id on
-    disk but keyed by name in memory, and the ptcs are what establish that
-    mapping."""
-    calibs = calib_dir()
-    flat_by_name: dict = {}
-    intrinsic_zernikes_by_name: dict = {}
-
-    for det_id in detector.detector_ids:
-        name = detector.names_by_id[det_id]
-
-        # Required.
-        flat_path = os.path.join(calibs, f"flat_{det_id}_{physical_filter}.fits")
-        if not os.path.exists(flat_path):
-            raise RuntimeError(
-                f"Missing required flat calib for detector {name} ({det_id}), "
-                f"physical_filter {physical_filter!r}: {flat_path}"
-            )
-        flat_by_name[name] = afwImage.ExposureF.readFits(flat_path)
-
-        # Optional (mirrors the real Butler connection's minimum=0): missing
-        # file just means no entry for this detector.
-        iz_path = os.path.join(calibs, f"intrinsicZernikes_{det_id}_{physical_filter}.fits")
-        if os.path.exists(iz_path):
-            intrinsic_zernikes_by_name[name] = ipIsr.IsrCalib.readFits(iz_path)
-
+    """Load the filter-dependent calibs for already-resolved refs. Always builds,
+    as `_build_detector_calibs` does."""
+    by_type = butler_inputs.get_calibs(refs)
     return FilterCalibs(
         physical_filter=physical_filter,
-        flat_by_name=flat_by_name,
-        intrinsic_zernikes_by_name=intrinsic_zernikes_by_name,
+        flat_by_name=by_type["flat"],
+        intrinsic_zernikes_by_name=by_type.get("intrinsicZernikes", {}),
     )
 
 
 class CalibIds(NamedTuple):
-    """What identifies each calib half, as the active backend sees it.
+    """What identifies each calib half: the dataset ids it resolved to.
 
-    This is the cache key for both halves, and it is the backend's answer rather
-    than anything derived from the /prepare command: under the butler a
-    recertification can change which datasets a given (filter, time) resolves to
-    without the filter changing at all, so keying on the filter string would
-    serve stale calibs indefinitely. Comparing identities *is* the staleness
-    check, which is why the backends need no separate is-stale call.
-
-    Both members must be hashable. Under the butler they are frozensets of
-    dataset UUIDs; under files the filter half is the physical_filter string and
-    the detector half is a constant, since a fixed calib_dir() cannot vary.
+    This is the cache key for both halves, and it is the butler's answer rather
+    than anything derived from the /prepare command: a recertification can
+    change which datasets a given (filter, time) resolves to without the filter
+    changing at all, so keying on the filter string would serve stale calibs
+    indefinitely. Comparing identities *is* the staleness check, which is why
+    nothing needs a separate is-stale call.
     """
 
-    detector: Any
-    filtered: Any
+    detector: frozenset
+    filtered: frozenset
 
-
-class FilesCalibBackend:
-    """Calibs as flat FITS files under calib_dir(), the default backend.
-
-    The testing path: needs no repo, no registry and nothing of the stack beyond
-    afw/ip_isr. It cannot answer "which calib was valid at time T" -- the
-    filename grammar has no slot for validity -- so `calib_time` is accepted and
-    ignored. That is sound here because the grammar also admits only one calib
-    per (type, detector[, physical_filter]), so there is never an ambiguity for a
-    timestamp to resolve.
-    """
-
-    name = "files"
-
-    def check(self) -> None:
-        """Startup check: the calib directory exists and holds something.
-
-        Only the directory, not the filenames: which calibs are required depends
-        on the exposure's physical_filter, which no startup check knows. A
-        missing ptc for one filter is a /prepare error; an empty or absent
-        directory is a server that cannot serve any filter.
-        """
-        d = calib_dir()
-        if not os.path.isdir(d):
-            raise CalibConfigError(
-                f"DONUT_SERVER_CALIB_DIR {d!r} is not a directory."
-            )
-        if not glob.glob(os.path.join(d, "*.fits")):
-            raise CalibConfigError(
-                f"DONUT_SERVER_CALIB_DIR {d!r} holds no .fits files; expected "
-                "ptc_*.fits, linearizer_*.fits, flat_*.fits (see README)."
-            )
-
-    def resolve(self, command: dict) -> CalibIds:
-        # The detector half is keyed on a constant: it is every ptc/linearizer/
-        # crosstalk file in a directory that does not change under us, so there
-        # is nothing for an identity to distinguish. Not None, which _ensure
-        # uses for "nothing cached".
-        return CalibIds(detector="files", filtered=command["physical_filter"])
-
-    def load_detector(self, ids: CalibIds) -> "DetectorCalibs":
-        return _build_detector_calibs()
-
-    def load_filter(self, ids: CalibIds, detector: "DetectorCalibs") -> "FilterCalibs":
-        return _build_filter_calibs(ids.filtered, detector)
-
-
-class ButlerCalibBackend:
-    """Calibs resolved through a real butler repo, as `pipetask run` would.
-
-    The whole point is fidelity to the offline pipeline, so resolution is
-    offloaded to the butler rather than reimplemented: the chained collection is
-    flattened to its concrete children *in order* and passed whole, with the
-    exposure's time as the timespan. Notably the chain is **not** filtered to its
-    CALIBRATION children:
-
-    - `AllDimensionsQuantumGraphBuilder` passes pipetask's `input_collections`
-      unfiltered; there is no collection_types= anywhere on that path.
-    - Rows from RUN/TAGGED collections get a synthetic unbounded validity range
-      (`Timespan(None, None)`) which overlaps everything, so an uncertified
-      dataset in a RUN satisfies any timespan.
-    - Find-first ranks purely by position in the sequence, with no preference
-      for CALIBRATION over RUN.
-
-    So a producer run early in the chain legitimately shadows a certification
-    later in it, and `LSSTCam/defaults` contains exactly such runs. That
-    fallback looks like a bug and is not: it is what the pipeline would have
-    used, which is the only answer this service is allowed to give. Filtering to
-    CALIBRATION would make us resolve calibs the pipeline does not, and in
-    LSSTCam it resolves *nothing* at times when only the producer runs answer.
-
-    Two traps, both deliberate:
-
-    - `timespan` is always a real instant, never None. For a calibration dataset
-      type `timespan=None` *excludes* the CALIBRATION collections rather than
-      relaxing the constraint, so the obvious "no constraint" shortcut silently
-      searches the wrong half of the chain.
-    - `CalibrationLookupError` (two overlapping validity ranges in one
-      CALIBRATION collection) propagates. Picking one would invent a policy the
-      pipeline declines to invent, and `crosstalk` in the local repo really does
-      have two open-ended spans -- so this is reachable, not theoretical.
-
-    The Butler is constructed per resolve and closed, never cached: the task
-    forks eight cutout workers per push, and an inherited live registry
-    connection is unsupported even where it appears to work -- for the
-    PostgreSQL registry a production repo actually has, a libpq socket shared
-    between parent and child corrupts both sides' protocol state, and sqlite
-    (what a locally built repo gets) is no safer. Construction is a small
-    fraction of the registry queries it enables, and resolution happens only on
-    /prepare, so there is nothing to win by holding one.
-    """
-
-    name = "butler"
-
-    # Both halves' dataset types, in the order DonutBlitzCornerConnections
-    # declares them. intrinsicZernikes has minimum=0 on the connection, so a
-    # miss is normal; the rest are required.
-    DETECTOR_TYPES = ("ptc", "linearizer", "crosstalk")
-    FILTER_TYPES = ("flat", "intrinsicZernikes")
-    OPTIONAL_TYPES = frozenset({"intrinsicZernikes"})
-
-    def check(self) -> None:
-        """Startup check: the repo opens and the collections name something.
-
-        Deliberately stops short of resolving a calib. That needs a
-        physical_filter and a timespan, which belong to an exposure and not to a
-        server -- and a repo that is missing one filter's flat is still a repo
-        worth starting against. What this catches is the class of error where no
-        request could ever succeed: an unopenable repo (the mistyped path), and
-        a collection chain that flattens to nothing.
-
-        The Butler is opened and closed here exactly as `resolve` does it, so
-        nothing butler-shaped survives into the fork path; see the class
-        docstring.
-        """
-        try:
-            butler = Butler.from_config(butler_repo(), writeable=False)
-        except Exception as exc:
-            # The stack's own message already names the path and explains the
-            # alias fallback, so it is quoted rather than replaced.
-            raise CalibConfigError(
-                f"DONUT_SERVER_BUTLER_REPO {butler_repo()!r} is not a usable "
-                f"butler repo: {exc}"
-            ) from exc
-        try:
-            # Raises its own message naming the repo when the chain is empty.
-            _flatten_collections(butler, butler_collections())
-        except CalibConfigError:
-            raise
-        except Exception as exc:
-            raise CalibConfigError(
-                f"DONUT_SERVER_BUTLER_COLLECTIONS {butler_collections()!r} "
-                f"cannot be resolved in {butler_repo()!r}: {exc}"
-            ) from exc
-        finally:
-            butler.close()
-
-    def resolve(self, command: dict) -> CalibIds:
-        """Resolve every calib to a DatasetRef and return the two UUID sets.
-
-        Stashes the refs so the subsequent load_* calls need not resolve again;
-        a cache hit discards them unused, which is the point of splitting
-        resolve from load -- a hit must not pay to read pixels.
-        """
-        physical_filter = command["physical_filter"]
-        timespan = _calib_timespan(command["calib_time"])
-
-        butler = Butler.from_config(butler_repo(), writeable=False)
-        try:
-            collections = _flatten_collections(butler, butler_collections())
-            detector_refs = self._find(
-                butler, collections, timespan, self.DETECTOR_TYPES, None
-            )
-            filter_refs = self._find(
-                butler, collections, timespan, self.FILTER_TYPES, physical_filter
-            )
-        finally:
-            # Drops the registry's connection, so nothing butler-shaped
-            # survives into the fork path.
-            butler.close()
-
-        self._detector_refs = detector_refs
-        self._filter_refs = filter_refs
-        self._physical_filter = physical_filter
-        return CalibIds(
-            detector=frozenset(ref.id for _, _, ref in detector_refs),
-            filtered=frozenset(ref.id for _, _, ref in filter_refs),
+    @classmethod
+    def of(cls, refs: butler_inputs.CalibRefs) -> "CalibIds":
+        return cls(
+            detector=frozenset(calib.ref.id for calib in refs.detector),
+            filtered=frozenset(calib.ref.id for calib in refs.filtered),
         )
-
-    def _find(self, butler, collections, timespan, dataset_types, physical_filter):
-        """(dataset_type, detector_id, ref) for every calib that resolves.
-
-        One find_dataset per (type, detector) rather than a bulk query: pipetask's
-        own per-quantum path raises NotImplementedError for this task, because
-        `detector` is not among its (instrument, visit) dimensions. A
-        per-detector find_dataset bottoms out in the same SQL union and the same
-        find-first window function, so it is equivalent where pipetask has no
-        path at all.
-        """
-        found = []
-        for dataset_type in dataset_types:
-            for det_id in CORNER_DETECTORS:
-                data_id = {"instrument": INSTRUMENT, "detector": det_id}
-                if physical_filter is not None:
-                    data_id["physical_filter"] = physical_filter
-                ref = butler.find_dataset(
-                    dataset_type, data_id, collections=collections, timespan=timespan
-                )
-                if ref is None:
-                    if dataset_type in self.OPTIONAL_TYPES:
-                        continue
-                    raise RuntimeError(
-                        f"No {dataset_type} calib resolved for detector "
-                        f"{CORNER_DETECTOR_NAMES[det_id]} ({det_id})"
-                        + (
-                            f", physical_filter {physical_filter!r}"
-                            if physical_filter is not None
-                            else ""
-                        )
-                        + f" at {timespan} in collections {collections!r}."
-                    )
-                found.append((dataset_type, det_id, ref))
-        return found
-
-    def load_detector(self, ids: CalibIds) -> "DetectorCalibs":
-        by_type = self._get_all(self._detector_refs)
-        names_by_id = {d: CORNER_DETECTOR_NAMES[d] for d in sorted(CORNER_DETECTORS)}
-        return DetectorCalibs(
-            detector_ids=sorted(CORNER_DETECTORS),
-            names_by_id=names_by_id,
-            ptc_by_name=by_type["ptc"],
-            linearizer_by_name=by_type["linearizer"],
-            crosstalk_by_name=by_type["crosstalk"],
-        )
-
-    def load_filter(self, ids: CalibIds, detector: "DetectorCalibs") -> "FilterCalibs":
-        by_type = self._get_all(self._filter_refs)
-        return FilterCalibs(
-            physical_filter=self._physical_filter,
-            flat_by_name=by_type["flat"],
-            intrinsic_zernikes_by_name=by_type.get("intrinsicZernikes", {}),
-        )
-
-    def _get_all(self, refs) -> dict:
-        """{dataset_type: {detector_name: calib}} for already-resolved refs.
-
-        Keyed by detector *name* to match the files backend and what
-        build_quantum_context reads. The name comes from CORNER_DETECTOR_NAMES
-        rather than the loaded object's `_detectorName`, so flats -- which are
-        ExposureF and have no such attribute -- are keyed the same way as the
-        ip_isr calibs.
-        """
-        out: dict = {}
-        butler = Butler.from_config(butler_repo(), writeable=False)
-        try:
-            for dataset_type, det_id, ref in refs:
-                name = CORNER_DETECTOR_NAMES[det_id]
-                out.setdefault(dataset_type, {})[name] = butler.get(ref)
-        finally:
-            butler.close()
-        return out
-
-
-def _flatten_collections(butler, collections: list[str]) -> list[str]:
-    """`collections` expanded to its concrete children, order preserved.
-
-    Order is load-bearing: find-first ranks by position in this sequence and
-    nothing else, so flattening must not sort or de-order. Chains are excluded
-    from the result (they are replaced by their children) but a non-chain is
-    returned as itself, so a bare RUN works too.
-    """
-    flat = [
-        info.name
-        for info in butler.collections.query_info(
-            collections, flatten_chains=True, include_chains=False
-        )
-    ]
-    if not flat:
-        # CalibConfigError rather than a bare RuntimeError: an empty chain is a
-        # property of the repo and the collection names, not of the request, so
-        # when check() hits it at startup it should be fatal rather than retried.
-        raise CalibConfigError(
-            f"Collections {collections!r} resolved to nothing in "
-            f"{butler_repo()!r}; is the repo the one you meant?"
-        )
-    return flat
-
-
-def _calib_timespan(calib_time: str):
-    """The /prepare `calib_time` string as a butler Timespan at that instant.
-
-    Parsed here rather than in the front-end, which deliberately imports no
-    astropy. TAI because that is what VisitInfo.date and the exposure records
-    carry; a string with its own offset still parses correctly.
-
-    An instant, not the visit's full timespan as pipetask passes. The two differ
-    only when a validity boundary falls inside an exposure, where the range form
-    raises CalibrationLookupError for an ambiguity an instant resolves cleanly --
-    and an instant is the only thing the files path or a mid-exposure prepare
-    could supply.
-    """
-    from astropy.time import Time
-
-    try:
-        when = Time(calib_time, scale="tai")
-    except Exception as exc:
-        raise CalibTimeError(
-            f"calib_time {calib_time!r} is not a parseable time: {exc}"
-        ) from exc
-    # fromInstant rather than Timespan(when, when), which is empty and matches
-    # nothing: a zero-width span excludes its own endpoints.
-    return Timespan.fromInstant(when)
-
-
-def calib_backend():
-    """The configured calib backend, resolved per call like calib_dir().
-
-    Per call rather than at import for the same reason: importing this module
-    must need no data and no repo, and the tests set the variable per test.
-    """
-    kind = os.environ.get("DONUT_SERVER_CALIB_BACKEND") or "files"
-    if kind == "files":
-        return FilesCalibBackend()
-    if kind == "butler":
-        return ButlerCalibBackend()
-    raise RuntimeError(
-        f"DONUT_SERVER_CALIB_BACKEND is {kind!r}; valid values are 'files' "
-        "(the default, flat FITS under DONUT_SERVER_CALIB_DIR) and 'butler' "
-        "(resolved from DONUT_SERVER_BUTLER_REPO)."
-    )
 
 
 def reconstruct_exposures(layout: list) -> dict[str, Any]:
@@ -1927,51 +1435,13 @@ def run_job(job_id: str, exposures: dict, num_workers: int | None = None) -> dic
     }
 
 
-def check_calib_config() -> None:
-    """Fail now if the configured calib backend could never serve a request.
-
-    Called from coordinator_main before the hello, which is the earliest point
-    that can do this at all: the check needs daf_butler, and the front-end
-    deliberately imports no part of the stack (uvicorn.run imports the app
-    in-process, so an import there is an import into the server). donutServer.py
-    validates everything it can without the stack and says so explicitly; this
-    is the other half.
-
-    Before the hello specifically, because the hello's contract is "fully ready
-    to serve". A bad repo caught here therefore never reaches the state where
-    both flights are up and /health reports ready while every /prepare 500s --
-    which is exactly how a mistyped --butler-repo used to present.
-
-    Raising CalibConfigError rather than exiting: the front-end owns the
-    decision about what a non-retryable bring-up failure does to the process,
-    and it is the only side that can report it to whoever started the server.
-    """
-    try:
-        backend = calib_backend()
-        backend.check()
-    except CalibConfigError:
-        # Already the right type, and already phrased for an operator.
-        raise
-    except RuntimeError as exc:
-        # An unknown DONUT_SERVER_CALIB_BACKEND, or a backend whose required
-        # variable is unset. Both are env typos with the same remedy as a bad
-        # repo, and donutServer.py's startup banner already warns about the
-        # first -- this is what makes the warning fatal instead of advisory.
-        #
-        # `check` is inside the try for the second of those: an unset
-        # DONUT_SERVER_CALIB_DIR reaches it as a bare RuntimeError out of
-        # calib_dir(), which used to leave bring-up to report a traceback for
-        # what is a one-line operator fix.
-        raise CalibConfigError(str(exc)) from exc
-
-
 def check_refcat_config() -> None:
     """Fail now if the configured refcat backend could never serve a request.
 
-    The refcat half of `check_calib_config`, and called from the same place for
-    the same reasons -- see that docstring. Everything it catches presents
-    identically without it: a mistyped directory or collection leaves both
-    flights up and /health ready while every /prepare 500s.
+    The refcat counterpart of `butler_inputs.check`, and called from the same
+    place for the same reasons -- see coordinator_main. Everything it catches
+    presents identically without it: a mistyped directory or collection leaves
+    both flights up and /health ready while every /prepare 500s.
 
     One thing it does beyond catching typos: under the butler backend it resolves
     the dataset type, which is where the shard level comes from. That makes a
@@ -1979,7 +1449,7 @@ def check_refcat_config() -> None:
     rather than at the first push, and it warms the memo so no /prepare pays for
     the lookup.
 
-    Every failure is retagged as CalibConfigError, which the front-end already
+    Every failure is retagged as ConfigError, which the front-end already
     treats as a non-retryable bring-up failure; refcat_store raises plain
     RuntimeErrors because it is imported by code that has no view of what a
     startup failure means.
@@ -1988,7 +1458,7 @@ def check_refcat_config() -> None:
         backend = refcat_store.refcat_backend()
         backend.check()
     except RuntimeError as exc:
-        raise CalibConfigError(str(exc)) from exc
+        raise ConfigError(str(exc)) from exc
 
 
 def configure_logging() -> str:
@@ -2365,10 +1835,18 @@ def coordinator_main(conn, shm_name: str) -> None:
     # since it is an operator typo and the operator is sitting at the terminal
     # that started the server. Everything above here fails by propagating,
     # whose traceback is the right surface for a bug; this is not a bug.
+    #
+    # Before the hello specifically, because the hello's contract is "fully
+    # ready to serve": a bad repo caught here never reaches the state where both
+    # flights are up and /health reports ready while every /prepare 500s, which
+    # is how a mistyped -b used to present. And here rather than in
+    # the front-end, because the checks need daf_butler and the front-end
+    # imports no part of the stack; donutServer.py checks everything it can
+    # without it.
     try:
-        check_calib_config()
+        butler_inputs.check()
         check_refcat_config()
-    except CalibConfigError as exc:
+    except ConfigError as exc:
         conn.send({"ok": False, "event": "fatal", "error": str(exc)})
         # Explicit, rather than returning and letting the finally below run: the
         # shared block's owner is the front-end, and a clean exit here races the
