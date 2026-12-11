@@ -67,6 +67,20 @@ def test_the_dashboard_page_is_localhost_only(monkeypatch):
     assert remote.get("/results/j1").status_code == 403
 
 
+def test_the_bare_url_redirects_to_the_dashboard(monkeypatch):
+    """`/` is what a browser opened on the tunnel tries first, and it used to
+    404. The redirect is followed here so a remote caller still lands on the
+    403."""
+    local = make_client(monkeypatch, peer=("127.0.0.1", 40000))
+    resp = local.get("/", follow_redirects=False)
+    assert resp.status_code == 307
+    assert resp.headers["location"] == "/dashboard"
+    assert local.get("/").status_code == 200
+
+    remote = make_client(monkeypatch, peer=("10.0.0.4", 40000))
+    assert remote.get("/").status_code == 403
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.5", "::1"])
 def test_a_loopback_caller_needs_no_token(monkeypatch, host):
     """The point of the change: an operator on the server's own host, or through an

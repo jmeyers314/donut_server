@@ -34,7 +34,7 @@ from multiprocessing.connection import wait as mp_wait
 from typing import Any, Callable, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from lsst.ts.donut_server import imgtypes
 from lsst.ts.donut_server import logtail
@@ -2736,6 +2736,18 @@ async def dashboard():
     bring-up and the whole job history.
     """
     return FileResponse(DASHBOARD_HTML, media_type="text/html")
+
+
+@app.get("/", include_in_schema=False)
+async def root():
+    """The bare URL, which is what a browser opened on the tunnel tries first.
+
+    Unguarded: /dashboard refuses a remote caller itself, and a 403 that
+    names the reason is more useful than one here. A 307 rather than a
+    permanent redirect, which a browser would cache past any later change to
+    what / serves.
+    """
+    return RedirectResponse("/dashboard")
 
 
 @app.get("/results/{job_id}", include_in_schema=False, dependencies=[Depends(require_local)])
