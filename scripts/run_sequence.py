@@ -17,7 +17,8 @@ Two deliberate departures from the hook's request, which is otherwise the same
 - `config_overrides`, `num_workers` and `any_imgtype` are passed through when
   given. The hook has no way to send any of them, by design.
 
-Layout it expects, one directory per exposure, as the replay tree is laid out:
+Layout it expects, one directory per exposure, as the replay tree is laid out.
+`--root` defaults to `$DONUT_SERVER_REPLAY_DIR`, which names that tree:
 
     <root>/MC_O_20260713_000050/MC_O_20260713_000050_R00_SW0.fits
                                /MC_O_20260713_000050_R00_SW0.json
@@ -67,6 +68,10 @@ RESULT_WAIT_S = 10.0
 # camera hook's `--max-time` covers. A backstop against a wedged server, not a
 # cadence control -- `--delay` is that.
 SUBMIT_TIMEOUT_S = 900
+
+# Spelled out rather than taken from `replay.REPLAY_DIR_VAR`: importing that
+# module pulls in `daq`, and with it `lsst.obs.lsst`, which nothing here needs.
+REPLAY_DIR_VAR = "DONUT_SERVER_REPLAY_DIR"
 
 
 def discover_dirs(root: str, pattern: str) -> list[str]:
@@ -201,8 +206,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--root",
-        default="replay",
-        help="directory holding one subdirectory per exposure (default: replay)",
+        default=os.environ.get(REPLAY_DIR_VAR),
+        help="directory holding one subdirectory per exposure "
+        f"(default: ${REPLAY_DIR_VAR})",
     )
     parser.add_argument(
         "-g",
@@ -284,6 +290,11 @@ def main() -> None:
         parser.error("--delay must be >= 0")
     if args.num_workers is not None and args.num_workers < 1:
         parser.error("-n/--num-workers must be >= 1")
+    if not args.root:
+        parser.error(
+            f"{REPLAY_DIR_VAR} is not set; point it at the tree of exposure "
+            "directories, or pass --root"
+        )
     # Checked before the first request, so a remote run without a token fails
     # now rather than after the first exposure.
     if not args.token and not client.host_is_loopback(args.host):

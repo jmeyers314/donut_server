@@ -173,9 +173,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--replay-dir",
-        default=os.environ.get(replay.REPLAY_DIR_VAR, "replay"),
+        default=os.environ.get(replay.REPLAY_DIR_VAR),
         help=f"the replay tree, holding one subdirectory per original exposure "
-        f"(default: ${replay.REPLAY_DIR_VAR}, else 'replay')",
+        f"(default: ${replay.REPLAY_DIR_VAR})",
     )
     parser.add_argument(
         "--source",
@@ -191,6 +191,13 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    # Required even with --source: the server has to be told which tree to
+    # substitute from, and the request printed below names it.
+    if not args.replay_dir:
+        parser.error(
+            f"{replay.REPLAY_DIR_VAR} is not set; point it at the replay tree, "
+            "or pass --replay-dir"
+        )
     try:
         source = args.source or first_exposure(args.replay_dir)
     except RuntimeError as exc:
