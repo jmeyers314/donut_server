@@ -1315,3 +1315,245 @@ def test_submit_dry_run_resolves_without_spending_a_flight(monkeypatch):
         assert "job_id" not in body
         # And it is not recorded, so a real submit afterwards is not refused.
         assert server.SUBMITTED == {}
+
+
+# ------------------------------------------------------ 16. the server baseline
+
+BASELINE_A = "config.maxFitScatter = 2.0\n"
+BASELINE_B = "config.maxFitScatter = 3.0\nconfig.donutSelector.magMax = 16.0\n"
+REQUEST_OVERRIDE = {"kind": "value", "field": "maxFitScatter", "value": "5.0"}
+RELOAD = "/admin/baseline/reload"
+
+
+def _repoint(link, target):
+    """`ln -sfn`, but atomic: the way to switch a running server's config."""
+    tmp = link.with_name(".current.tmp")
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
+
+
+def _baseline_link(monkeypatch, tmp_path, **files):
+    """Write `files`, point current.py at the first, and name it in the env."""
+    for name, text in files.items():
+        (tmp_path / name).write_bytes(text if isinstance(text, bytes) else text.encode())
+    link = tmp_path / "current.py"
+    _repoint(link, next(iter(files)))
+    monkeypatch.setenv(server.BASELINE_ENV, str(link))
+    return link
+
+
+def _entry(path, text):
+    """The override entry a baseline file becomes."""
+    return {"kind": "python", "name": os.path.realpath(path), "text": text}
+
+
+def _stub_check(monkeypatch, reject, kind="config_override"):
+    """Have `check_overrides` refuse any list carrying the file named `reject`.
+
+    Keyed on the file rather than on call order, so the startup check of the
+    baseline the test started with passes whenever it happens to run.
+    """
+    real_send = server.Coord.send_command
+
+    async def send(self, command):
+        if command.get("cmd") == "check_overrides":
+            names = [e.get("name") or "" for e in command["config_overrides"]]
+            if any(name.endswith(reject) for name in names):
+                return {"ok": False, "error": "No field 'nopeNotAField'", "kind": kind}
+        return await real_send(self, command)
+
+    monkeypatch.setattr(server.Coord, "send_command", send)
+
+
+@pytest.fixture
+def fatal(monkeypatch):
+    """What the startup check would have stopped the server for. Replaces the
+    production handler, which SIGTERMs this process."""
+    reasons: list = []
+    monkeypatch.setattr(server, "_fatal_config_handler", reasons.append)
+    return reasons
+
+
+def _prepare_with(client, overrides):
+    return client.post(
+        "/prepare",
+        json={
+            "physical_filter": "r_57",
+            "boresight_ra": 1.0,
+            "boresight_dec": 2.0,
+            "calib_time": CALIB_TIME,
+            "config_overrides": overrides,
+        },
+        headers=auth(),
+    )
+
+
+def _baseline(client):
+    return client.get("/health", headers=auth()).json()["baseline"]
+
+
+def test_prepare_puts_the_baseline_ahead_of_the_request(monkeypatch, tmp_path, fatal):
+    """Stacking: the baseline first, so the request's own entries win wherever
+    both set a field, and the baseline's other fields still apply."""
+    _baseline_link(monkeypatch, tmp_path, **{"a.py": BASELINE_A})
+    coord = make_coord()
+    with make_client(monkeypatch, coord) as client:
+        resp = _prepare_with(client, [REQUEST_OVERRIDE])
+        assert resp.status_code == 200
+        assert coord.primed_args["config_overrides"] == [
+            _entry(tmp_path / "a.py", BASELINE_A),
+            REQUEST_OVERRIDE,
+        ]
+        # The reply echoes the effective list, so a producer's own log shows the
+        # baseline it ran on.
+        echoed = resp.json()["config_overrides"]
+        assert [e["kind"] for e in echoed] == ["python", "value"]
+        assert echoed[0]["name"] == os.path.realpath(tmp_path / "a.py")
+    assert fatal == []
+
+
+def test_submit_applies_the_baseline_exactly_once(monkeypatch, tmp_path, fatal):
+    """/submit calls prepare() itself, so a merge anywhere else would apply the
+    baseline twice."""
+    _baseline_link(monkeypatch, tmp_path, **{"a.py": BASELINE_A})
+    coord = make_coord()
+    with make_client(monkeypatch, coord) as client:
+        _stub_resolve(monkeypatch)
+        resp = client.post(
+            "/submit",
+            json={"directory": "/tmp/x", "config_overrides": [REQUEST_OVERRIDE]},
+            headers=auth(),
+        )
+        assert resp.status_code == 200
+        assert coord.primed_args["config_overrides"] == [
+            _entry(tmp_path / "a.py", BASELINE_A),
+            REQUEST_OVERRIDE,
+        ]
+
+
+def test_an_empty_baseline_is_no_baseline(monkeypatch, tmp_path, fatal):
+    """So pointing the link at an empty file is how to get back to defaults,
+    with the same cache keys as a server started without a baseline."""
+    _baseline_link(monkeypatch, tmp_path, **{"empty.py": "\n  \n"})
+    coord = make_coord()
+    with make_client(monkeypatch, coord) as client:
+        assert _prepare_with(client, []).status_code == 200
+        assert coord.primed_args["config_overrides"] == []
+        assert _baseline(client)["overrides"] == []
+
+
+def test_reload_follows_the_link(monkeypatch, tmp_path, fatal):
+    link = _baseline_link(
+        monkeypatch, tmp_path, **{"a.py": BASELINE_A, "b.py": BASELINE_B}
+    )
+    coord = make_coord()
+    with make_client(monkeypatch, coord) as client:
+        assert _baseline(client)["resolved"] == os.path.realpath(tmp_path / "a.py")
+        assert _baseline(client)["on_disk_changed"] is False
+
+        # Repointed but not yet reloaded: what the next reload would read is no
+        # longer what is installed, and prepares still get the old one.
+        _repoint(link, "b.py")
+        assert _baseline(client)["on_disk_changed"] is True
+
+        resp = client.post(RELOAD, headers=auth())
+        assert resp.status_code == 200
+        assert resp.json()["changed"] is True
+        assert resp.json()["baseline"]["resolved"] == os.path.realpath(tmp_path / "b.py")
+        assert _baseline(client)["on_disk_changed"] is False
+
+        assert _prepare_with(client, []).status_code == 200
+        assert coord.primed_args["config_overrides"] == [
+            _entry(tmp_path / "b.py", BASELINE_B)
+        ]
+
+        # An edit in place is noticed too, not only a repoint.
+        (tmp_path / "b.py").write_text(BASELINE_B + "config.maxFitScatter = 4.0\n")
+        assert _baseline(client)["on_disk_changed"] is True
+
+
+def test_a_reload_with_nothing_new_reports_unchanged(monkeypatch, tmp_path, fatal):
+    _baseline_link(monkeypatch, tmp_path, **{"a.py": BASELINE_A})
+    with make_client(monkeypatch, make_coord()) as client:
+        resp = client.post(RELOAD, headers=auth())
+        assert resp.status_code == 200
+        assert resp.json()["changed"] is False
+
+
+@pytest.mark.parametrize("kind, status", [("config_override", 400), (None, 500)])
+def test_a_rejected_reload_keeps_the_previous_baseline(
+    monkeypatch, tmp_path, fatal, kind, status
+):
+    """One bad save must not take out every exposure after it."""
+    link = _baseline_link(
+        monkeypatch,
+        tmp_path,
+        **{"a.py": BASELINE_A, "bad.py": "config.nopeNotAField = 1\n"},
+    )
+    _stub_check(monkeypatch, reject="bad.py", kind=kind)
+    coord = make_coord()
+    with make_client(monkeypatch, coord) as client:
+        _repoint(link, "bad.py")
+        resp = client.post(RELOAD, headers=auth())
+        assert resp.status_code == status
+        assert "nopeNotAField" in resp.json()["detail"]
+
+        assert _baseline(client)["resolved"] == os.path.realpath(tmp_path / "a.py")
+        assert _baseline(client)["on_disk_changed"] is True
+        assert _prepare_with(client, []).status_code == 200
+        assert coord.primed_args["config_overrides"] == [
+            _entry(tmp_path / "a.py", BASELINE_A)
+        ]
+    assert fatal == []
+
+
+def test_a_reload_of_a_dangling_link_keeps_the_previous_baseline(
+    monkeypatch, tmp_path, fatal
+):
+    link = _baseline_link(monkeypatch, tmp_path, **{"a.py": BASELINE_A})
+    with make_client(monkeypatch, make_coord()) as client:
+        _repoint(link, "missing.py")
+        assert _baseline(client)["on_disk_changed"] is True
+
+        resp = client.post(RELOAD, headers=auth())
+        assert resp.status_code == 409
+        assert "cannot read" in resp.json()["detail"]
+        assert _baseline(client)["resolved"] == os.path.realpath(tmp_path / "a.py")
+
+
+def test_reload_without_a_baseline_configured_is_a_409(monkeypatch):
+    with make_client(monkeypatch, make_coord()) as client:
+        resp = client.post(RELOAD, headers=auth())
+        assert resp.status_code == 409
+        assert server.BASELINE_ENV in resp.json()["detail"]
+        assert _baseline(client) is None
+
+
+def test_a_baseline_a_coordinator_rejects_stops_the_server(monkeypatch, tmp_path, fatal):
+    """Checked once a flight is up, so a bad file fails the startup rather than
+    every exposure after it."""
+    _baseline_link(monkeypatch, tmp_path, **{"a.py": BASELINE_A})
+    _stub_check(monkeypatch, reject="a.py")
+    with make_client(monkeypatch, make_coord()):
+        poll_until(lambda: fatal, what="the startup check's verdict")
+    assert server.BASELINE_ENV in fatal[0]
+    assert os.path.realpath(tmp_path / "a.py") in fatal[0]
+    assert "nopeNotAField" in fatal[0]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, "#" * (server.MAX_OVERRIDE_TEXT_BYTES + 1), b"\xff\xfe not utf-8\n"],
+    ids=["dangling", "oversize", "not-utf8"],
+)
+def test_an_unloadable_baseline_aborts_startup(monkeypatch, tmp_path, contents):
+    """Before any flight is spawned, so there is nothing to reap."""
+    if contents is None:
+        link = tmp_path / "current.py"
+        _repoint(link, "missing.py")
+        monkeypatch.setenv(server.BASELINE_ENV, str(link))
+    else:
+        _baseline_link(monkeypatch, tmp_path, **{"a.py": contents})
+
+    with pytest.raises(server.BaselineUnreadable, match=server.BASELINE_ENV):
+        server._load_baseline_at_startup()

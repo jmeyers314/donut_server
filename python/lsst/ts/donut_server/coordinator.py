@@ -478,6 +478,33 @@ def build_task(spec: list[dict] | None) -> tuple[Any, str]:
     return task, config.saveToString()
 
 
+def _check_refcat_config(task: Any) -> None:
+    """Check the reference catalog `task`'s config names is in the input repo.
+
+    Whatever the task's own config names, so a request's override is read from
+    the repo as well as wired into the quantum. The server's default passed
+    this at startup, so a failure here is that override's, which is operator
+    error and a 400.
+    """
+    try:
+        butler_inputs.check_refcat(task.config.connections.refCat)
+    except ConfigError as exc:
+        raise ConfigOverrideError(f"connections.refCat: {exc}") from exc
+
+
+def check_overrides(spec: list[dict] | None) -> None:
+    """Raise ConfigOverrideError if a prepare carrying `spec` would reject it.
+
+    The front-end's check of a server baseline before it swaps one in, so a bad
+    file is refused at reload rather than failing every exposure after it. The
+    two halves of `_build_entry` that can reject an override, without the
+    refcat load or anything that touches the live entry: `build_task` alone
+    would accept a `connections.refCat` that a real prepare refuses.
+    """
+    task, _ = build_task(spec)
+    _check_refcat_config(task)
+
+
 def require_task() -> tuple[Any, Any]:
     """(universe, task) for the push path. Never builds anything.
 
@@ -683,16 +710,8 @@ def _build_entry(key: "PrepareKey", command: dict) -> tuple["PreparedEntry", dic
     # the write itself happens after the push reply, where a raise reaches nobody.
     os.makedirs(stamp_dir(), exist_ok=True)
 
-    # Whatever the task's own config names, so a request's override is read
-    # from the repo as well as wired into the quantum. The server's default
-    # passed this at startup, so a failure here is that override's, which is
-    # operator error and a 400.
-    dataset_type = task.config.connections.refCat
-    try:
-        butler_inputs.check_refcat(dataset_type)
-    except ConfigError as exc:
-        raise ConfigOverrideError(f"connections.refCat: {exc}") from exc
-    store = refcat_store.RefCatStore(dataset_type)
+    _check_refcat_config(task)
+    store = refcat_store.RefCatStore(task.config.connections.refCat)
     refcat_timing = store.ensure(command["boresight_ra"], command["boresight_dec"])
 
     entry = PreparedEntry(key=key, task=task, task_dump=task_dump, refcat_store=store)
@@ -1787,6 +1806,16 @@ def plot_flight_main(conn) -> None:
             conn.send({"ok": False, "error": f"unknown cmd {cmd!r}"})
 
 
+def _error_kind(exc: Exception) -> str | None:
+    """Tag a failed command so the front-end can answer 400 for operator error
+    and 500 for everything else; only str(exc) crosses the Pipe."""
+    if isinstance(exc, ConfigOverrideError):
+        return "config_override"
+    if isinstance(exc, CalibTimeError):
+        return "calib_time"
+    return None
+
+
 def coordinator_main(conn, shm_name: str) -> None:
     """Serial command loop: recv one command, dispatch, send response, repeat."""
     # Become our own process-group leader so the front-end can os.killpg() this
@@ -1893,15 +1922,16 @@ def coordinator_main(conn, shm_name: str) -> None:
                         "prepared_key": prepared["key"],
                     })
                 except Exception as exc:
-                    # Tagged so the front-end can answer 400 for operator error and
-                    # 500 for everything else; only str(exc) crosses this Pipe.
-                    if isinstance(exc, ConfigOverrideError):
-                        kind = "config_override"
-                    elif isinstance(exc, CalibTimeError):
-                        kind = "calib_time"
-                    else:
-                        kind = None
-                    conn.send({"ok": False, "error": str(exc), "kind": kind})
+                    conn.send({"ok": False, "error": str(exc), "kind": _error_kind(exc)})
+            elif cmd == "check_overrides":
+                # Replies with no config dump: the front-end only needs a
+                # verdict, and the ~77 KB dump would describe a task that is
+                # thrown away here.
+                try:
+                    check_overrides(command.get("config_overrides"))
+                    conn.send({"ok": True})
+                except Exception as exc:
+                    conn.send({"ok": False, "error": str(exc), "kind": _error_kind(exc)})
             elif cmd == "push":
                 try:
                     prepared_key = command.get("prepared_key")

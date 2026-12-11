@@ -191,3 +191,49 @@ def test_require_task_refuses_before_any_prepare(monkeypatch):
     monkeypatch.setattr(coordinator, "_TASK", None)
     with pytest.raises(RuntimeError, match="no task configured"):
         coordinator.require_task()
+
+
+# check_overrides is the front-end's test of a baseline before it is installed.
+# Its refCat half opens the input repo, so it is stubbed here; the real check is
+# in test_refcat_backend_butler.py, which skips without a repo.
+
+
+def test_check_overrides_rejects_what_build_task_rejects(monkeypatch):
+    monkeypatch.setattr(coordinator.butler_inputs, "check_refcat", lambda name: None)
+
+    with pytest.raises(coordinator.ConfigOverrideError, match="nopeNotAField"):
+        coordinator.check_overrides([python("config.nopeNotAField = 1\n")])
+    with pytest.raises(coordinator.ConfigOverrideError, match="zernikes"):
+        coordinator.check_overrides([value("doZernikesOutput", "True")])
+
+
+def test_check_overrides_checks_the_refcat_the_overrides_name(monkeypatch):
+    """`build_task` alone would accept a `connections.refCat` that a prepare
+    refuses, which is the reason the check is more than a `build_task`."""
+    seen = []
+    monkeypatch.setattr(coordinator.butler_inputs, "check_refcat", seen.append)
+
+    coordinator.check_overrides([value("connections.refCat", "another_cat")])
+
+    assert seen == ["another_cat"]
+
+
+def test_check_overrides_reports_a_refused_refcat_as_an_override_error(monkeypatch):
+    def refuse(name):
+        raise coordinator.ConfigError(f"{name} is not a reference catalog")
+
+    monkeypatch.setattr(coordinator.butler_inputs, "check_refcat", refuse)
+
+    with pytest.raises(coordinator.ConfigOverrideError, match="connections.refCat"):
+        coordinator.check_overrides([])
+
+
+def test_check_overrides_leaves_the_live_task_alone(monkeypatch):
+    """It runs on a flight between jobs, so it must not retarget the config a
+    PREPARED job is about to push against."""
+    monkeypatch.setattr(coordinator.butler_inputs, "check_refcat", lambda name: None)
+    before = (coordinator._TASK, coordinator._TASK_DUMP)
+
+    coordinator.check_overrides([value("maxFitScatter", "2.5")])
+
+    assert (coordinator._TASK, coordinator._TASK_DUMP) == before

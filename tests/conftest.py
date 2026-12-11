@@ -1,7 +1,24 @@
 """Fixtures shared across test modules."""
+import sys
 from typing import NamedTuple
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_baseline(monkeypatch):
+    """No test inherits a server baseline config.
+
+    Not from the shell, which the lifespan reads (scons passes only an
+    allowlist through, but a bare pytest passes everything), and not from an
+    earlier test's lifespan, which installs it in a module global. Only reset
+    if the server is already imported, so a stack-only module is not made to
+    import it.
+    """
+    monkeypatch.delenv("DONUT_SERVER_BASELINE_CONFIG", raising=False)
+    server = sys.modules.get("lsst.ts.donut_server.server")
+    if server is not None:
+        monkeypatch.setattr(server, "BASELINE", None)
 
 
 class OpenedButler(NamedTuple):

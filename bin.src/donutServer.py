@@ -82,6 +82,16 @@ def main() -> None:
         "catalog from, highest priority first (default LSSTCam/defaults; "
         "DONUT_SERVER_INPUT_COLLECTIONS)",
     )
+    # Written into the environment like the rest, because the lifespan is what
+    # reads it. Normally a symlink: POST /admin/baseline/reload re-reads
+    # whatever it points at, so switching configs needs no restart.
+    parser.add_argument(
+        "--baseline-config",
+        metavar="FILE",
+        help="pipetask-style config file applied to every prepare, ahead of the "
+        "request's own -c/-C overrides; re-read by POST /admin/baseline/reload "
+        "(DONUT_SERVER_BASELINE_CONFIG)",
+    )
     # Default-on, with a flag to get the raw log back. One open dashboard is
     # ~2.5 access lines a second, which buries the one line a push emits -- and
     # the lines it hides are the ones that carry no information: a successful
@@ -107,6 +117,7 @@ def main() -> None:
         (args.num_plot_flights, "DONUT_SERVER_NUM_PLOT_FLIGHTS"),
         (args.input_butler, "DONUT_SERVER_INPUT_BUTLER"),
         (args.input, "DONUT_SERVER_INPUT_COLLECTIONS"),
+        (args.baseline_config, "DONUT_SERVER_BASELINE_CONFIG"),
     ):
         if flag is not None:
             os.environ[var] = str(flag)
@@ -149,6 +160,15 @@ def main() -> None:
         "  collections="
         f"{os.environ.get('DONUT_SERVER_INPUT_COLLECTIONS', 'LSSTCam/defaults')}"
     )
+
+    # Where the link points as well as the link, since the target is the one
+    # that says which config this is. Not checked here: the lifespan reads the
+    # file and aborts startup if it cannot, whatever started the server.
+    baseline = os.environ.get("DONUT_SERVER_BASELINE_CONFIG")
+    if baseline:
+        print(f"Baseline config: {baseline} -> {os.path.realpath(baseline)}")
+    else:
+        print("Baseline config: (none)")
 
     # Still generated even though the dashboard no longer asks for one: the token is
     # what protects /prepare and /push from the network. Callers on this host are

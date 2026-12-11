@@ -178,6 +178,9 @@
 
 <section>
   <h2>Coordinator flights <span class="note" id="coord-note"></span></h2>
+  <!-- The server's baseline config, applied to every prepare ahead of the
+       request's own overrides. Pool-wide, so above the per-flight panels. -->
+  <div class="facts" id="baseline"></div>
   <!-- One of these per flight, cloned at render time and its ids prefixed "fN-".
        A template's content is inert and not part of the document, so the ids below
        never collide with the clones' -- but they are still the ids paint() looks
@@ -517,6 +520,28 @@ function renderFlights(h) {
       "  ·  total " + fmt.ram(total);
   }
   for (const f of flights) renderCoord(f);
+  renderBaseline(h.baseline);
+}
+
+function renderBaseline(b) {
+  const row = el("baseline");
+  row.textContent = "";
+  const s = put(row, "span", "baseline ");
+  if (!b) {
+    put(s, "b", "(none)");
+    return;
+  }
+  // The link's target, not the link: the target's name is what says which
+  // config this is. An empty file is a baseline of no overrides.
+  const ov = b.overrides || [];
+  put(s, "b", ov.length ? b.resolved + " (" + ov[0].lines + "L)" : b.resolved + " (empty)");
+  const t = put(row, "span", "loaded ");
+  put(t, "b", fmt.clock(b.loaded_at));
+  // Only shown when the file has moved on, since a reload is the fix and a
+  // permanent "current" chip would be noise.
+  if (b.on_disk_changed) {
+    put(row, "span", "changed on disk: reload pending", "chip off");
+  }
 }
 
 function renderCoord(h) {

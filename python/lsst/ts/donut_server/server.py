@@ -1533,9 +1533,21 @@ plot_pool = PlotQueue(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Before any flight is spawned, so an unreadable file aborts startup with
+    # nothing to reap.
+    _load_baseline_at_startup()
     await pool.start()
     await plot_pool.start()
+    check = None
+    if BASELINE is not None and BASELINE.overrides:
+        check = asyncio.create_task(_check_baseline_at_startup(BASELINE))
     yield
+    if check is not None:
+        check.cancel()
+        try:
+            await check
+        except (asyncio.CancelledError, Exception):
+            pass
     await plot_pool.aclose()
     await pool.aclose()
 
@@ -1781,6 +1793,162 @@ def _redact_primed_args(args: Optional[dict]) -> Optional[dict]:
     return shown
 
 
+# A pipetask-style config file applied to every prepare, ahead of the request's
+# own -c/-C list, so a producer that sends no overrides -- the camera hook --
+# still runs on the operator's choice of config. Normally a symlink, so that
+# switching between named configs is `ln -sfn` plus a POST to
+# /admin/baseline/reload, and a restart comes back on whatever the link points
+# at.
+BASELINE_ENV = "DONUT_SERVER_BASELINE_CONFIG"
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """One load of the baseline file: what was read, and from where."""
+
+    configured: str  # the path as named, normally a symlink
+    resolved: str  # what it pointed at when read
+    overrides: list  # as _parse_overrides returns; [] for an empty file
+    mtime_ns: int
+    size: int
+    loaded_at: float  # wall clock
+
+
+# Set at startup and replaced only by a reload that a coordinator has accepted.
+BASELINE: Optional[Baseline] = None
+
+# Held across a reload's read, check and swap, so two concurrent reloads cannot
+# finish in the wrong order and leave the older file installed.
+_BASELINE_LOCK = asyncio.Lock()
+
+
+class BaselineUnreadable(RuntimeError):
+    """`DONUT_SERVER_BASELINE_CONFIG` names a file that cannot be loaded.
+
+    Raised from the lifespan for ShmTooSmall's reason: no flight has a child
+    yet, so letting it propagate makes uvicorn abort startup and print it.
+    """
+
+
+def _read_baseline(configured: str) -> Baseline:
+    """Load the file `configured` names, without installing it.
+
+    Resolved once and the *resolved* path opened, so the recorded target, the
+    stat and the text all describe one file even if the link is repointed
+    mid-read. Raises OSError for a missing, dangling or unreadable file, and
+    HTTPException(400) for one the override parser refuses.
+    """
+    resolved = os.path.realpath(configured)
+    try:
+        with open(resolved, encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            text = f.read()
+    except UnicodeDecodeError as exc:
+        raise HTTPException(400, f"{resolved} is not UTF-8: {exc}") from exc
+    # Whitespace-only is no entry rather than an empty one, so a link repointed
+    # at an empty file is exactly "no baseline": the same cache keys, digest
+    # and primed_args match as a server started without one.
+    spec = [{"kind": "python", "name": resolved, "text": text}] if text.strip() else []
+    try:
+        overrides = _parse_overrides({"config_overrides": spec})
+    except HTTPException as exc:
+        raise HTTPException(400, f"{resolved}: {exc.detail}") from exc
+    return Baseline(
+        configured=configured,
+        resolved=resolved,
+        overrides=overrides,
+        mtime_ns=st.st_mtime_ns,
+        size=st.st_size,
+        loaded_at=time.time(),
+    )
+
+
+def _load_baseline_at_startup() -> None:
+    """Install the baseline the environment names, or none if it names none."""
+    global BASELINE
+    configured = os.environ.get(BASELINE_ENV)
+    if not configured:
+        BASELINE = None
+        return
+    try:
+        BASELINE = _read_baseline(os.path.abspath(configured))
+    except OSError as exc:
+        raise BaselineUnreadable(f"{BASELINE_ENV}={configured}: {exc}") from exc
+    except HTTPException as exc:
+        raise BaselineUnreadable(f"{BASELINE_ENV}={configured}: {exc.detail}") from exc
+
+
+def _baseline_overrides() -> list:
+    return list(BASELINE.overrides) if BASELINE is not None else []
+
+
+def _baseline_health() -> Optional[dict]:
+    """The installed baseline for /health, and whether the file has moved on.
+
+    `on_disk_changed` is what catches "repointed the link, forgot to reload".
+    One stat per call, no read, which is what makes it affordable at /health's
+    1 Hz; a stat that fails counts as changed, since the file the next reload
+    would read is no longer the one installed.
+    """
+    baseline = BASELINE
+    if baseline is None:
+        return None
+    try:
+        now = os.path.realpath(baseline.configured)
+        st = os.stat(now)
+        on_disk_changed = (
+            now != baseline.resolved
+            or st.st_mtime_ns != baseline.mtime_ns
+            or st.st_size != baseline.size
+        )
+    except OSError:
+        on_disk_changed = True
+    return {
+        "configured": baseline.configured,
+        "resolved": baseline.resolved,
+        "loaded_at": baseline.loaded_at,
+        "overrides": _digest_overrides(baseline.overrides),
+        "on_disk_changed": on_disk_changed,
+    }
+
+
+async def _check_overrides(spec: list) -> None:
+    """Have a coordinator build and discard a task from `spec`, raising as
+    prepare would.
+
+    On whichever flight is free, routed the way /submit's resolve is: the check
+    holds no config and leaves primed_args alone (send_command records only
+    prepares), so one flight's verdict is every flight's.
+    """
+    coord = pool.select({"cmd": "check_overrides"})
+    async with pool.queued(coord):
+        resp = await coord.send_command({"cmd": "check_overrides", "config_overrides": spec})
+    if not resp.get("ok"):
+        status = 400 if resp.get("kind") == "config_override" else 500
+        raise HTTPException(status, resp.get("error", "override check failed"))
+
+
+async def _check_baseline_at_startup(baseline: Baseline) -> None:
+    """Stop the server if a coordinator rejects the baseline it started with.
+
+    In the background rather than awaited by the lifespan: the check needs a
+    READY flight, bring-up takes ~15 s, and uvicorn answers nothing -- not even
+    /health -- until the lifespan yields.
+    """
+    try:
+        await _check_overrides(baseline.overrides)
+    except (CoordinatorLost, CoordinatorUnavailable):
+        # Nothing to check against. The flights report their own failure, and
+        # the first prepare runs the same checks anyway.
+        return
+    except HTTPException as exc:
+        # Any rejection, not just a 400: a prepare carrying this baseline would
+        # fail the same way, so every exposure would.
+        _fatal_config_handler(
+            f"{BASELINE_ENV}={baseline.configured} -> {baseline.resolved}: {exc.detail}"
+        )
+
+
 @app.post("/prepare", dependencies=[Depends(check_auth)])
 async def prepare(body: dict):
     # The boresight is required: it is what lets the coordinator pre-load
@@ -1788,7 +1956,12 @@ async def prepare(body: dict):
     # keeping the shard reads off the push critical path.
     boresight_ra = _required_float(body, "boresight_ra")
     boresight_dec = _required_float(body, "boresight_dec")
-    overrides = _parse_overrides(body)
+    # The baseline first, so the request's own entries win wherever both set a
+    # field. Merged here and nowhere else: /submit calls this function with its
+    # already-parsed list, so merging in _parse_overrides or in /submit would
+    # apply the baseline twice. Everything downstream -- flight matching, the
+    # restart replay, the coordinator's cache key -- sees only the merged list.
+    overrides = _baseline_overrides() + _parse_overrides(body)
 
     command = {
         "cmd": "prepare",
@@ -1831,8 +2004,9 @@ async def prepare(body: dict):
         prepared_key=resp.get("prepared_key"),
     )
     # `generation` lets the producer's own logs attribute a latency spike to a
-    # coordinator restart. The override digest is echoed so a --loop producer's own
-    # log records the config each cycle actually ran with.
+    # coordinator restart. The override digest is echoed, baseline included, so
+    # a --loop producer's own log records the config each cycle actually ran
+    # with.
     return {
         "job_id": job_id,
         "state": JobState.PREPARED,
@@ -2661,6 +2835,10 @@ async def health(request: Request, response: Response, authorization: str = Head
                 # rather than just counting.
                 "drawing": {str(k): v for k, v in plot_pool.drawing.items()},
             },
+            # Pool-wide, not per flight: every prepare gets the same one. A
+            # flight still primed with an older baseline shows it in its own
+            # primed_args.
+            "baseline": _baseline_health(),
         }
     )
     return body
@@ -2716,6 +2894,42 @@ async def admin_restart(
             for coord in targets
         ],
     }
+
+
+@app.post("/admin/baseline/reload", dependencies=[Depends(check_auth)])
+async def admin_baseline_reload():
+    """Re-read the baseline file and, if a coordinator accepts it, use it.
+
+    Takes no body: the file DONUT_SERVER_BASELINE_CONFIG names is the only
+    source, so a reload and a restart always end up on the same baseline, and
+    this cannot be used to send code to the coordinator. Which file that is was
+    fixed at startup; what it points at is not, which is the point of making it
+    a link.
+
+    Checked before it is swapped in, and on any failure the previous baseline
+    keeps serving. Re-reading on every prepare instead would turn one bad save
+    into a 400 for every exposure after it, reported only in the camera hook's
+    per-exposure logs.
+
+    Changes what later prepares get, and nothing else. A job already PREPARED
+    keeps the config it was prepared with, and a flight restarted after this
+    replays its last prepare verbatim, old baseline included, because that
+    replay is what keeps such a job pushable.
+    """
+    global BASELINE
+    configured = os.environ.get(BASELINE_ENV)
+    if not configured:
+        raise HTTPException(409, f"{BASELINE_ENV} is not set; there is no baseline to reload")
+    async with _BASELINE_LOCK:
+        try:
+            candidate = _read_baseline(os.path.abspath(configured))
+        except OSError as exc:
+            raise HTTPException(409, f"cannot read {configured}: {exc}") from exc
+        if candidate.overrides:
+            await _check_overrides(candidate.overrides)
+        changed = _baseline_overrides() != candidate.overrides
+        BASELINE = candidate
+    return {"baseline": _baseline_health(), "changed": changed}
 
 
 # ------------------------------------------------------------------- dashboard

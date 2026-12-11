@@ -95,7 +95,9 @@ if (( count == 8 )); then
     # headers itself and cross-checks all 8 sensors, so this request is
     # identical for production and for a BTS replay; replay substitution is
     # switched on server-side with DONUT_SERVER_REPLAY_DIR, which only the
-    # server process ever reads.
+    # server process ever reads. Nor are config overrides: the server applies
+    # its own baseline config (DONUT_SERVER_BASELINE_CONFIG) to every exposure,
+    # so switching configs needs no edit here.
 
     # Release the lock before the long request. flock lives on the open file
     # description, not on this process, so the backgrounded curl below would

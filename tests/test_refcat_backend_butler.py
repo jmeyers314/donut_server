@@ -118,6 +118,20 @@ def test_a_request_naming_a_non_refcat_is_an_operator_error():
         coordinator._build_entry(key, command)
 
 
+def test_the_baseline_check_refuses_a_non_refcat():
+    """The reload check runs the refCat check a prepare does, so a baseline
+    naming a bad catalog is refused before it is installed rather than at the
+    next exposure."""
+    with pytest.raises(coordinator.ConfigOverrideError, match="connections.refCat"):
+        coordinator.check_overrides(
+            [{"kind": "value", "field": "connections.refCat", "value": "flat"}]
+        )
+
+
+def test_the_baseline_check_passes_the_default_catalog():
+    coordinator.check_overrides([])
+
+
 def test_the_task_config_names_the_default_catalog():
     task, _ = coordinator.build_task(None)
     assert task.config.connections.refCat == REFCAT

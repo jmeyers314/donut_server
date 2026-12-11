@@ -210,7 +210,8 @@ read.
 
 Overrides ride on `/prepare` rather than a separate endpoint so they survive a coordinator restart:
 the front-end replays the last successful prepare verbatim, override list included. Consequently
-**a prepare states the config in full** — a bare `/prepare` with no `-c`/`-C` resets to defaults, and
+**a prepare states the config in full** — a bare `/prepare` with no `-c`/`-C` resets to the
+[server baseline](#server-baseline-donut_server_baseline_config) (to defaults, if there is none), and
 is how you back out of a bad override set.
 
 Two ways to see what is actually installed:
@@ -233,13 +234,66 @@ Each half is keyed on the set of dataset ids it resolved to, not on the filter, 
 recertification invalidates the half it actually changed. Every prepare re-resolves (cheap, and reported as `resolve_s`) because the resolve is what
 produces the key — but a hit then reads no pixels.
 
+### Server baseline (`DONUT_SERVER_BASELINE_CONFIG`)
+
+The camera hook sends no overrides, so without this every production fit runs on defaults. The
+**baseline** is a pipetask-style config file, the same format as a `-C` file, that the server applies
+to every prepare *ahead of* the request's own list. The two stack, last write wins:
+
+> task defaults → the service's own defaults (`doSelectionOutput`, `connections.refCat`) → baseline
+> → the request's `-c`/`-C`, in order
+
+So `run_sequence.py -c maxFitScatter=5.0` against a server whose baseline also sets `maxFitScatter`
+and `donutSelector.magMax` runs with `5.0` and the baseline's `magMax`.
+
+| variable | flag | default | meaning |
+|---|---|---|---|
+| `DONUT_SERVER_BASELINE_CONFIG` | `--baseline-config` | none | the baseline file, normally a symlink |
+
+Point the variable at a **symlink** and keep the named configs beside it. Switching is then a repoint
+and a reload, with no restart, and a restart comes back on whatever the link points at:
+
+```zsh
+cd ~/donut_configs                         # nominal.py, experiment.py, and an empty defaults.py
+ln -sfn nominal.py current.py
+bin/donutServer.py -b ~/repo --baseline-config ~/donut_configs/current.py
+
+ln -sfn experiment.py current.py           # later, while it runs
+curl -sS -X POST http://127.0.0.1:28861/admin/baseline/reload
+```
+
+`POST /admin/baseline/reload` takes no body. It re-reads the file the link now points at, has a
+coordinator build a throwaway task from it (the same checks a prepare makes, `connections.refCat`
+included), and only then installs it. **On any failure the previous baseline keeps serving**: a 400
+for an override the task refuses, a 409 if the variable is unset or the file cannot be read, and a 503
+if no flight is up to check it. The reply is `{"baseline": ..., "changed": ...}`.
+
+- **Only later prepares change.** A job already PREPARED keeps the config it was prepared with. A
+  flight restarted after a reload replays its last prepare verbatim, old baseline included, until its
+  next prepare, because that replay is what keeps such a job pushable.
+- **An empty (or whitespace-only) file is no baseline**, with the same cache keys as a server
+  started without one. `ln -sfn defaults.py current.py` plus a reload is how to get back to defaults.
+- **Which path is fixed at startup**; what it points at is not. Changing the variable itself needs a
+  restart.
+- **A bad file stops the server at startup.** One that cannot be read, is over the 256 KB `-C` limit,
+  or is not UTF-8 aborts startup before any flight spawns. One that a coordinator rejects prints
+  `FATAL` and shuts the server down once the first flight is up.
+
+To see what is installed: `/health` carries `baseline` (`configured`, `resolved`, `loaded_at`, the
+override digest, and `on_disk_changed`, which is true when the link has been repointed or the file
+edited since the last reload). The dashboard shows the same on a row above the flights, with a
+"reload pending" chip. In every prepare's digest the baseline is a `-C` entry named by the file the
+link resolved to.
+
 ### Three sharp edges
 
 - **`-C` is arbitrary code execution** in the coordinator, pre-fork, as the service user — `exec` is
   how pipetask config files work. Note this composes with the loopback exemption below: anyone who
   can reach 127.0.0.1 can run code here without a token. That is a widening of the existing
   concession that a shell user on this host is already trusted, from "can spend your CPU" to "can run
-  code", so weigh it before exposing the port.
+  code", so weigh it before exposing the port. The server baseline is `exec`'d the same way, so
+  whoever can write it or repoint its link chooses code that runs on every exposure. Keep that
+  directory writable by operators only.
 - **`-c savePlots=True` is a 400 at prepare**, and wanting it is a sign you want the plot flights
   below instead. Since ts_wep `f5ce1351` the three diagnostic plots are butler `Output` datasets, so
   turning this on leaves three output connections this service builds no refs for — the same
@@ -511,7 +565,7 @@ ordinary state for the ~17 s after a job reports DONE, exactly as `/result/<job_
 ## Verification
 
 ```zsh
-python -m pytest tests/ -q                      # 333 tests; the 47 that read the input
+python -m pytest tests/ -q                      # 353 tests; the 49 that read the input
                                                 # repo skip unless
                                                 # DONUT_SERVER_INPUT_BUTLER is set (its
                                                 # search path must hold the default
@@ -528,6 +582,8 @@ bin/donutClient.py --visit 2026071300478 --wait 60
 bin/donutClient.py --visit 2026071300478 --wait 60 --images   # also saves the stamps
 bin/donutClient.py --visit 2026071300478 --wait 60 -c maxFitScatter=2.0
 curl -si localhost:28861/config | head -20      # 200, X-Donut-Stale: 0
+curl -s localhost:28861/health | jq .baseline   # with --baseline-config; null without
+curl -sS -X POST localhost:28861/admin/baseline/reload   # 409 without --baseline-config
 ```
 
 ### Rehearsing a replay
