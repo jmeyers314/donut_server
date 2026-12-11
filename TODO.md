@@ -122,7 +122,7 @@ Scratch list, arbitrary order.
       for the files tree, 2.10 s at htm6 and 3.09 s at htm5, with identical
       donuts. The files backend, the reshard and level discovery are gone; the
       catalog is the task config's `connections.refCat`, defaulting to
-      `monster_20250219_aostrim_htm7`, found through the input search path.
+      `the_monster_20250219_aos_trim`, found through the input search path.
       The 50 ms/dataId trap still matters: at level 7 a pointing is 64 shards,
       so bulk ref resolution is what keeps this fast. See `Reference Catalog
       Storage.md` for the storage-format measurements, whose GPFS caveats
@@ -136,7 +136,7 @@ Scratch list, arbitrary order.
       within 1.85° of its visits, short of the service's 2.0°
       `FIELD_RADIUS_DEG`, and not the trimmed catalog the service reads by
       default. A repo built from one therefore needs the whole-sky
-      `monster_20250219_aostrim_htm7` collection imported separately and
+      `the_monster_20250219_aos_trim` collection imported separately and
       chained in; exporting the visits' share of that instead, out to 2.0°,
       would make a blitz repo enough on its own.
 

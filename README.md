@@ -116,7 +116,7 @@ it holds the catalog at the level the task reads.
 
 ```zsh
 bin/donutServer.py -b ~/repo        # production: the catalog's collection is in LSSTCam/defaults
-bin/donutServer.py -b /repo/main -i LSSTCam/defaults,u/jmeyers3/refcats/monster_20250219_aostrim_htm7
+bin/donutServer.py -b /repo/main -i LSSTCam/defaults,u/jmeyers3/refcats/the_monster_20250219_aos_trim
 ```
 
 | variable | flag | default | meaning |
@@ -150,7 +150,7 @@ collections.
 
 The catalog is whatever dataset type the task config's `connections.refCat` names, found through
 the same search path as the calibs — the mechanism a pipeline YAML uses to point a task at a
-catalog. The service's default is `monster_20250219_aostrim_htm7`: the Monster trimmed to the rows
+catalog. The service's default is `the_monster_20250219_aos_trim`: the Monster trimmed to the rows
 and columns the task reads (g brighter than 18, matching its `magLimit`), one dataset per htm7
 pixel. Not the task's own default of `the_monster_20250219`: a repo built by
 `scripts/export_blitz_repo.py` holds only its visits' share of that one, which would pass every
@@ -161,7 +161,7 @@ in `-i` holds it; either failure is fatal before the server reports ready. At US
 is not in `LSSTCam/defaults`, hence the longer `-i` above. In a repo of your own, chain it in once:
 
 ```zsh
-butler collection-chain ~/repo LSSTCam/defaults --mode extend u/jmeyers3/refcats/monster_20250219_aostrim_htm7
+butler collection-chain ~/repo LSSTCam/defaults --mode extend refcats/the_monster_20250219_aos_trim
 ```
 
 A request can name another catalog with `-c connections.refCat=<dataset type>`, plus its own filter
@@ -615,7 +615,7 @@ Acceptance criteria for the r_57 exposure — a packaging or refactoring change 
 path, so any movement here means import order or thread clamping regressed:
 
 - boresight `ra=283.6660 dec=-28.1326`
-- prepare `refcat`: `dataset_type: monster_20250219_aostrim_htm7`, `n_shards: 64`,
+- prepare `refcat`: `dataset_type: the_monster_20250219_aos_trim`, `n_shards: 64`,
   `n_rows: 447417` (~1–1.5 s cold over GPFS, under 0.2 s on production's local repo, ~0.0003 s on
   a repeat)
 - prepare `task`: `reused: false` and ~0.14 s on the first prepare or any changed override list,

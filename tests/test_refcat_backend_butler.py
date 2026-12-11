@@ -2,7 +2,7 @@
 and what the task is handed.
 
 Needs a repo whose search path holds the default catalog -- at USDF,
-DONUT_SERVER_INPUT_COLLECTIONS=LSSTCam/defaults,u/jmeyers3/refcats/monster_20250219_aostrim_htm7
+DONUT_SERVER_INPUT_COLLECTIONS=LSSTCam/defaults,u/jmeyers3/refcats/the_monster_20250219_aos_trim
 -- so the whole module skips without DONUT_SERVER_INPUT_BUTLER, the same
 convention test_calib_backend_butler.py uses.
 

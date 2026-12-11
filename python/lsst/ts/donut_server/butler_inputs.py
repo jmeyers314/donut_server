@@ -62,7 +62,7 @@ REFCAT_DIMENSION = f"htm{REFCAT_LEVEL}"
 # `the_monster_20250219`, which a repo built by scripts/export_blitz_repo.py
 # holds only for its visits' shards: that would pass every startup check and
 # then fail at prepare on the first new field.
-DEFAULT_REFCAT = "monster_20250219_aostrim_htm7"
+DEFAULT_REFCAT = "the_monster_20250219_aos_trim"
 
 
 class ConfigError(RuntimeError):

@@ -169,7 +169,7 @@ Recommended for production (not present): xxhash checksum in the header. Early s
 
 The reference catalog is read from the input repo, through the same search path as the calibs, as
 whatever dataset type the task config's `connections.refCat` names — the mechanism a pipeline YAML
-uses. The service's default is `monster_20250219_aostrim_htm7`, one dataset per htm7 pixel, whole-sky:
+uses. The service's default is `the_monster_20250219_aos_trim`, one dataset per htm7 pixel, whole-sky:
 a row and column cut of the 880 GB `the_monster_20250219`, rows with `phot_g_mean` mag ≤ 18 (matching
 the task's `magLimit.maximum = 18`), 12 columns — `id`, `coord_ra`, `coord_dec`, `coord_raErr`,
 `coord_decErr`, `phot_g_mean_flux`, `monster_ComCam_{u,g,r,i,z,y}_flux`. Startup refuses a default
