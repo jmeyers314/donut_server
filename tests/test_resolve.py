@@ -4,11 +4,15 @@ Needs only `$DONUT_SERVER_REPLAY_DIR`, which is why these are not in
 `test_daq.py`: that module compares assembled pixels against a reference, so
 it skips entirely without `$DONUT_SERVER_RAW_DIR` too.
 
-The case worth covering here is the calibration frame. A dark is taken with
-tracking disabled, so it has no pointing to report, and it is the one frame
-type that resolves to an incomplete answer on purpose -- `boresight` is None
-and everything else is populated. `/submit` declines it on the image type;
-the tests for that stub the resolve out, so nothing else exercises a real one.
+The case worth covering here is the calibration frame taken with tracking
+off, a dark for instance: it has no pointing to report, and it is the one frame
+that resolves to an incomplete answer on purpose -- `boresight` is None and
+everything else is populated. `/submit` declines it on the image type; the
+tests for that stub the resolve out, so nothing else exercises a real one.
+
+Not every calibration frame is that case. A bias or flat taken while the mount
+tracks has a pointing like any other exposure, and resolves to one, so the
+frame is found by its tracking rather than assumed from its image type.
 """
 from __future__ import annotations
 
@@ -23,36 +27,45 @@ REPLAY_DIR = os.environ.get("DONUT_SERVER_REPLAY_DIR", "")
 
 
 def _by_skippability() -> tuple[str | None, str | None]:
-    """One skippable exposure directory and one fittable one, or None each.
+    """One calibration exposure directory taken with tracking off and one
+    fittable one, or None each.
 
-    Classified by reading `IMGTYPE` off a single sensor rather than by
-    directory name, so this keeps working on any replay tree. Only the first
-    of each kind is needed, so this stops as soon as it has both.
+    Classified off a single sensor's header rather than by directory name, so
+    this keeps working on any replay tree: `IMGTYPE` for which kind it is, and
+    the same `tracking_radec` resolve reads for whether it has a pointing. A
+    calibration frame with one is passed over, since it is not the case the
+    tests below are about. Only the first of each kind is needed, so this stops
+    as soon as it has both.
     """
-    skippable = fittable = None
+    unpointed = fittable = None
     for directory in sorted(glob.glob(os.path.join(REPLAY_DIR, "*"))):
         if not os.path.isdir(directory):
             continue
         try:
-            header = daq.read_header(daq.sw_paths(directory)[0])
+            path = daq.sw_paths(directory)[0]
+            header = daq.read_header(path)
+            if str(header["IMGTYPE"]).upper() not in imgtypes.SKIP_IMGTYPES:
+                fittable = fittable or directory
+            elif unpointed is None:
+                if daq.obs_info(header, filename=path).tracking_radec is None:
+                    unpointed = directory
         except Exception:
             continue
-        if str(header["IMGTYPE"]).upper() in imgtypes.SKIP_IMGTYPES:
-            skippable = skippable or directory
-        else:
-            fittable = fittable or directory
-        if skippable and fittable:
+        if unpointed and fittable:
             break
-    return skippable, fittable
+    return unpointed, fittable
 
 
-_SKIPPABLE, _FITTABLE = _by_skippability() if REPLAY_DIR else (None, None)
+_UNPOINTED, _FITTABLE = _by_skippability() if REPLAY_DIR else (None, None)
 
 _WHERE = REPLAY_DIR or "$DONUT_SERVER_REPLAY_DIR (unset)"
 
-needs_skippable = pytest.mark.skipif(
-    _SKIPPABLE is None,
-    reason=f"no {'/'.join(sorted(imgtypes.SKIP_IMGTYPES))} exposure in {_WHERE}",
+needs_unpointed = pytest.mark.skipif(
+    _UNPOINTED is None,
+    reason=(
+        f"no {'/'.join(sorted(imgtypes.SKIP_IMGTYPES))} exposure taken with "
+        f"tracking off in {_WHERE}"
+    ),
 )
 
 needs_fittable = pytest.mark.skipif(
@@ -60,15 +73,15 @@ needs_fittable = pytest.mark.skipif(
 )
 
 
-@needs_skippable
+@needs_unpointed
 def test_a_calibration_frame_resolves_without_a_pointing() -> None:
-    """A dark is taken with tracking disabled, so it has no boresight.
+    """A calibration frame taken with tracking off has no boresight.
 
     Reported as `boresight=None` rather than refused: nothing here decides
     whether an exposure is worth fitting, `/submit` does that on the image
     type.
     """
-    source, image_type = daq.resolve_exposure_dir(_SKIPPABLE)
+    source, image_type = daq.resolve_exposure_dir(_UNPOINTED)
 
     assert image_type.upper() in imgtypes.SKIP_IMGTYPES
     assert source.boresight is None
@@ -80,7 +93,7 @@ def test_a_calibration_frame_resolves_without_a_pointing() -> None:
     assert len(source.handles) == daq.EXPECTED_SENSORS
 
 
-@needs_skippable
+@needs_unpointed
 def test_the_coordinator_reports_a_calibration_frame_in_full() -> None:
     """Everything but the pointing reaches the front end.
 
@@ -90,7 +103,7 @@ def test_the_coordinator_reports_a_calibration_frame_in_full() -> None:
     """
     from lsst.ts.donut_server import coordinator
 
-    found = coordinator.resolve_exposure(_SKIPPABLE)
+    found = coordinator.resolve_exposure(_UNPOINTED)
 
     assert found["imgtype"].upper() in imgtypes.SKIP_IMGTYPES
     assert found["boresight_ra"] is None and found["boresight_dec"] is None
