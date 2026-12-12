@@ -241,3 +241,19 @@ Scratch list, arbitrary order.
 
 - [ ] **Rethink where the config should live.**  Also nproc.  Maybe default in the
       dashboard followed by http overrides?
+
+- [ ] **Skip-type frames with an unknown filter fail instead of skipping** —
+      `/submit` checks `SKIP_IMGTYPES` only after the resolve returns, but
+      `daq.resolve_exposure_dir` rejects an unknown filter while building its
+      result (`client._check_known_filter`). So a DARK/BIAS/FLAT taken with no
+      filter in the beam comes back as a 400 "no calibs for" rather than a 200
+      `SKIPPED`. Likely rare, since calibration frames usually have a filter
+      in. Fix by not applying the filter check to skip types in the resolve;
+      a forced (`any_imgtype`) one would then fail later, at the calib load.
+
+- [ ] **Skip `IMGTYPE UNKNOWN`?** — the summit's deliberate test image
+      (MC_C_20261212_000001: `UNKNOWN`, filter `NONE`, no pointing or
+      telemetry) went through the hook and the resolve's consistency checks
+      and then 400'd on the filter. Correct, but it reads as an error in the
+      `_donut.log`. If test images like it are routine, adding `UNKNOWN` to
+      `SKIP_IMGTYPES` would make them `SKIPPED` instead.
