@@ -38,6 +38,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from lsst.ts.donut_server import imgtypes
 from lsst.ts.donut_server import logtail
+from lsst.ts.donut_server import manifest
 from lsst.ts.donut_server import protocol
 from lsst.ts.donut_server import table_view
 from lsst.ts.donut_server import tmpfs
@@ -407,6 +408,12 @@ class Coord:
         self._fatal_reason: Optional[str] = None
         # One slot, never per-job: the dump is ~77 KB and must not reach a JobRecord.
         self._config_snapshot: Optional[ConfigSnapshot] = None
+        # What the child loaded, from its hello; see GET /manifest. Kept with
+        # the generation it describes, so a manifest from a child that has
+        # since died is recognizable as such rather than silently current.
+        self._manifest: Optional[dict] = None
+        self._manifest_error: Optional[str] = None
+        self._manifest_generation: Optional[int] = None
 
     # ---------------------------------------------------------------- accessors
 
@@ -480,6 +487,11 @@ class Coord:
     @property
     def config_snapshot(self) -> Optional[ConfigSnapshot]:
         return self._config_snapshot
+
+    @property
+    def manifest(self) -> tuple[Optional[dict], Optional[str], Optional[int]]:
+        """(manifest, capture error, generation it describes)."""
+        return self._manifest, self._manifest_error, self._manifest_generation
 
     @property
     def in_flight(self) -> int:
@@ -706,6 +718,9 @@ class Coord:
 
             self._generation += 1
             self._child_pid = msg.get("pid", self._proc.pid)
+            self._manifest = msg.get("manifest")
+            self._manifest_error = msg.get("manifest_error")
+            self._manifest_generation = self._generation
             self._child_started_at = time.monotonic()
             # A successful hello resets the counter, so unrelated crashes hours
             # apart never accumulate into DEGRADED.
@@ -2661,6 +2676,53 @@ def _config_is_stale(coord: Coord, snap: ConfigSnapshot) -> bool:
     succeed), or the coordinator is currently unprimed.
     """
     return snap.generation != coord.generation or coord.primed_args is None
+
+
+def _flight_manifest(coord: Coord) -> dict:
+    """One flight's entry in GET /manifest: what it loaded, and its config.
+
+    The full config sha256, not /health's 12-character fingerprint: this one is
+    compared across hosts, and saved to be compared later.
+    """
+    env_manifest, error, generation = coord.manifest
+    snap = coord.config_snapshot
+    return {
+        "index": coord.index,
+        "state": coord.state.value,
+        "generation": coord.generation,
+        "pid": coord.child_pid,
+        "manifest": env_manifest,
+        "manifest_error": error,
+        "manifest_generation": generation,
+        "config": None if snap is None else {
+            "dump_sha256": snap.sha256,
+            "overrides": snap.overrides,
+            "generation": snap.generation,
+            "stale": _config_is_stale(coord, snap),
+        },
+    }
+
+
+@app.get("/manifest", dependencies=[Depends(check_auth)])
+async def deployment_manifest(response: Response):
+    """What the Zernike flights loaded, for comparing deployments. Read-only.
+
+    Each coordinator captures a manifest as it starts (see `manifest.capture`),
+    so this reports the code each running process imported, not what is on
+    disk now. `manifest` is the server as one record, for
+    `donutManifest snapshot --server` to save and `donutManifest diff` to
+    compare; it is null when the flights disagree, with `problems` saying how.
+
+    Plot flights are left out: they draw from finished tables and compute no
+    Zernikes, so they are not part of what a validation validates.
+
+    Served from the front-end's cache, like /config, so it answers while a
+    flight is busy or restarting. ~150 KB a flight, so not for polling.
+    """
+    response.headers.update(_NO_STORE)
+    flights = [_flight_manifest(c) for c in pool.flights]
+    combined, problems = manifest.combine(flights)
+    return {"manifest": combined, "problems": problems, "flights": flights}
 
 
 @app.get("/config", dependencies=[Depends(check_auth)])

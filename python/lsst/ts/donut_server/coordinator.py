@@ -87,6 +87,7 @@ from lsst.ts.donut_server import exposure_codec
 from lsst.ts.donut_server import daq
 from lsst.ts.donut_server import replay
 from lsst.ts.donut_server import logtail
+from lsst.ts.donut_server import manifest
 from lsst.ts.donut_server import refcat_store
 from lsst.ts.donut_server import butler_inputs
 # Re-exported: the command loop tags CalibTimeError for a 400, bring-up treats
@@ -1963,12 +1964,26 @@ def coordinator_main(conn, shm_name: str) -> None:
     # the single-thread and BLAS invariants the task's forks depend on still hold.
     daq.warm_up()
 
+    # What this process loaded, for GET /manifest. Here rather than in the
+    # front-end because spawn re-imports from disk: a flight respawned after a
+    # `git pull` runs the new HEAD, and only it can say so. Never fatal -- the
+    # manifest is information, and a git hiccup must not cost a flight. Safe
+    # before the task's forks for the same reason as the warm-up: subprocess
+    # starts no thread on POSIX.
+    try:
+        env_manifest, manifest_error = manifest.capture(), None
+    except Exception as exc:
+        env_manifest, manifest_error = None, f"{type(exc).__name__}: {exc}"
+
     # Sent only once, and only after the BLAS assert, the shared block, the
     # calib config and the warm-up are all good -- so "hello" means fully ready
     # to serve, not merely spawned. Without it the parent cannot distinguish a
     # healthy child from one that is 15 s into importing afw + ts_wep, or one
     # that is about to fail the assert.
-    conn.send({"ok": True, "event": "hello", "pid": os.getpid()})
+    conn.send({
+        "ok": True, "event": "hello", "pid": os.getpid(),
+        "manifest": env_manifest, "manifest_error": manifest_error,
+    })
 
     # After the hello, deliberately. Everything above -- the single-thread
     # assert, the BLAS clamp check, opening the shared block -- fails by

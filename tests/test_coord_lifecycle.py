@@ -1557,3 +1557,59 @@ def test_an_unloadable_baseline_aborts_startup(monkeypatch, tmp_path, contents):
 
     with pytest.raises(server.BaselineUnreadable, match=server.BASELINE_ENV):
         server._load_baseline_at_startup()
+
+
+# --------------------------------------------------------- the manifest
+
+
+def test_manifest_reports_what_the_flight_loaded_and_then_its_config(monkeypatch):
+    """The hello's manifest is served as is; the config joins it after a prepare.
+
+    Before any exposure the server cannot know its resolved config, and the
+    combined record says so with a null rather than omitting the key.
+    """
+    coord = make_coord()
+    with make_client(monkeypatch, coord) as client:
+        poll_until(lambda: coord.state is CoordState.READY, what="READY")
+        body = client.get("/manifest", headers=auth()).json()
+        assert body["problems"] == []
+        combined = body["manifest"]
+        assert combined["products"]["ts_wep"]["git"]["head"] == "a" * 40
+        assert combined["source"] == {"kind": "server", "flights": [0], "generations": [1]}
+        assert combined["config"] is None
+
+        assert prepare(client).status_code == 200
+        body = client.get("/manifest", headers=auth()).json()
+        config = body["manifest"]["config"]
+        assert len(config["dump_sha256"]) == 64
+        assert config["dump_sha256"] == coord.config_snapshot.sha256
+
+
+def test_manifest_is_null_when_flights_loaded_different_code(monkeypatch):
+    """Two flights on two HEADs are not one deployment, so there is no record
+    to save -- only the per-flight entries and a problem naming the product."""
+    a = make_coord()
+    b = Coord(
+        target=fake_coordinator.main_other_code,
+        target_args=([],),
+        shm_size=TEST_SHM_SIZE,
+        backoff=(0.0, 0.0, 0.0),
+    )
+    with make_client(monkeypatch, a, b) as client:
+        poll_until(
+            lambda: a.state is CoordState.READY and b.state is CoordState.READY,
+            what="both READY",
+        )
+        body = client.get("/manifest", headers=auth()).json()
+        assert body["manifest"] is None
+        (problem,) = body["problems"]
+        assert "flight 1 differs from flight 0" in problem and "ts_wep" in problem
+        heads = [f["manifest"]["products"]["ts_wep"]["git"]["head"] for f in body["flights"]]
+        assert heads == ["a" * 40, "b" * 40]
+
+
+def test_manifest_needs_auth_off_loopback(monkeypatch):
+    coord = make_coord()
+    with make_client(monkeypatch, coord) as client:
+        # TestClient's peer is "testclient", not a loopback address.
+        assert client.get("/manifest").status_code == 401

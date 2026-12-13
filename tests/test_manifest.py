@@ -61,6 +61,7 @@ def _base() -> dict:
         "pip": {},
         "baseline": {"path": "/cfg/current.py", "resolved": "/cfg/unpaired.py", "sha256": "f" * 64},
         "env": {"DONUT_SERVER_REPLAY_DIR": "/replay"},
+        "config": None,
     }
 
 
@@ -219,3 +220,124 @@ def test_cli_exit_code_reflects_mismatches(tmp_path: Path) -> None:
     changed["conda"]["numpy"] = "2.3.5 py313_0"
     b.write_text(json.dumps(changed))
     assert manifest.main(["diff", str(a), str(b)]) == 1
+
+
+# --- config, and the server's manifest --------------------------------------
+
+
+def _with_config(m: dict, sha: str = "c" * 64) -> dict:
+    m["config"] = {"dump_sha256": sha, "overrides": []}
+    return m
+
+
+def test_config_must_match_when_both_sides_have_one() -> None:
+    a, b = _with_config(_base()), _with_config(_base(), "d" * 64)
+    assert _severities(manifest.diff(a, b)) == [("config", "dump_sha256", MISMATCH)]
+    assert manifest.diff(a, _with_config(_base())) == []
+
+
+def test_a_config_on_one_side_only_is_reported_as_not_compared() -> None:
+    diffs = manifest.diff(_base(), _with_config(_base()))
+    assert _severities(diffs) == [("config", "dump_sha256", INFO)]
+    assert "not compared: A has no config" in diffs[0].detail
+
+
+def test_a_manifest_from_before_the_config_section_still_diffs() -> None:
+    old = _base()
+    del old["config"]
+    assert manifest.diff(old, _base()) == []
+
+
+def _flight(index: int, m: dict | None = None, generation: int = 1, config=None, **kw) -> dict:
+    return {
+        "index": index, "state": "ready", "generation": generation, "pid": 100 + index,
+        "manifest": _base() if m is None else m, "manifest_error": None,
+        "manifest_generation": generation, "config": config, **kw,
+    }
+
+
+def _config(sha: str = "c" * 64, stale: bool = False) -> dict:
+    return {"dump_sha256": sha, "overrides": [], "generation": 1, "stale": stale}
+
+
+def test_agreeing_flights_combine_into_one_server_manifest() -> None:
+    combined, problems = manifest.combine([
+        _flight(0, config=_config()), _flight(1, generation=3, config=_config()),
+    ])
+    assert problems == []
+    assert combined["source"] == {"kind": "server", "flights": [0, 1], "generations": [1, 3]}
+    assert combined["config"] == {"dump_sha256": "c" * 64, "overrides": []}
+
+
+def test_flights_on_different_code_do_not_combine() -> None:
+    other = _base()
+    other["products"]["ts_wep"]["git"]["head"] = "b" * 40
+    combined, problems = manifest.combine([_flight(0), _flight(1, other)])
+    assert combined is None
+    assert len(problems) == 1 and "flight 1 differs from flight 0: products ts_wep" in problems[0]
+
+
+def test_flights_holding_different_configs_do_not_combine_but_a_stale_one_is_ignored() -> None:
+    combined, problems = manifest.combine([
+        _flight(0, config=_config()), _flight(1, config=_config("d" * 64)),
+    ])
+    assert combined is None and "different configs" in problems[0]
+
+    combined, problems = manifest.combine([
+        _flight(0, config=_config()), _flight(1, config=_config("d" * 64, stale=True)),
+    ])
+    assert problems == [] and combined["config"]["dump_sha256"] == "c" * 64
+
+
+def test_a_flight_without_a_current_manifest_is_a_problem() -> None:
+    restarting = _flight(1, generation=2, state="restarting")
+    restarting["manifest_generation"] = 1
+    failed = _flight(2, manifest_error="CalledProcessError: git died")
+    failed["manifest"] = None
+    combined, problems = manifest.combine([_flight(0), restarting, failed])
+    assert combined is None
+    assert problems == [
+        "flight 1: no current manifest (state restarting)",
+        "flight 2: CalledProcessError: git died",
+    ]
+    # One flight on its own still describes that flight.
+    combined, problems = manifest.combine([_flight(0)])
+    assert problems == [] and combined["source"]["flights"] == [0]
+
+
+def test_snapshot_from_a_server_writes_its_manifest_or_exits_2(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import json
+
+    other = _base()
+    other["products"]["ts_wep"]["git"]["head"] = "b" * 40
+    flights = [_flight(0, config=_config()), _flight(1, other)]
+    combined, problems = manifest.combine(flights)
+    body = {"manifest": combined, "problems": problems, "flights": flights}
+    monkeypatch.setattr(manifest, "fetch", lambda url, token: body)
+
+    out = tmp_path / "server.json"
+    assert manifest.main(["snapshot", "--server", "-o", str(out)]) == 2
+    assert not out.exists()
+    assert "--flight N" in capsys.readouterr().err
+
+    assert manifest.main(["snapshot", "--server", "--flight", "0", "-o", str(out)]) == 0
+    saved = json.loads(out.read_text())
+    assert saved["source"]["flights"] == [0]
+    assert saved["config"]["dump_sha256"] == "c" * 64
+    assert manifest.main(["snapshot", "--server", "--flight", "7"]) == 2
+
+
+def test_overrides_compare_by_content_not_by_where_the_file_lives() -> None:
+    def with_baseline(path: str, sha: str) -> dict:
+        m = _with_config(_base())
+        m["config"]["overrides"] = [
+            {"kind": "python", "name": path, "lines": 1, "bytes": 37, "sha256": sha}
+        ]
+        return m
+
+    a = with_baseline("/home/a/configs/unpaired.py", "9f72b10cd5d4")
+    assert manifest.diff(a, with_baseline("/home/b/configs/unpaired.py", "9f72b10cd5d4")) == []
+    changed = with_baseline("/home/a/configs/unpaired.py", "000000000000")
+    assert _severities(manifest.diff(a, changed)) == [("config", "overrides", INFO)]

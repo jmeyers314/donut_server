@@ -36,7 +36,41 @@ def _fork_holder() -> None:
     os._exit(11)
 
 
-def main(conn, shm_name: str, script=()) -> None:
+def fake_manifest(head: str = "a" * 40) -> dict:
+    """A minimal but complete manifest, as the real hello carries one.
+
+    Complete because the front-end runs `manifest.diff` across flights, which
+    reads every section. `head` is ts_wep's HEAD, the one thing a test varies
+    to make two flights disagree.
+    """
+    return {
+        "schema": 1,
+        "source": {"kind": "shell"},
+        "captured_at": "2026-12-13T00:00:00+00:00",
+        "host": {"hostname": "fake", "platform": "fake", "python": "3.13"},
+        "stack": {"rubin_env": "14.1.0 fake", "conda_prefix": "/c", "eups_path": "/e"},
+        "products": {
+            "ts_wep": {
+                "source": "local",
+                "dir": "/src/ts_wep",
+                "git": {"head": head, "branch": "main", "dirty": False,
+                        "diff_sha256": None, "untracked": {}},
+            },
+        },
+        "conda": {},
+        "pip": {},
+        "baseline": None,
+        "env": {},
+        "config": None,
+    }
+
+
+def main_other_code(conn, shm_name: str, script=()) -> None:
+    """`main` on a different ts_wep HEAD: a flight respawned after a pull."""
+    main(conn, shm_name, script, head="b" * 40)
+
+
+def main(conn, shm_name: str, script=(), head: str = "a" * 40) -> None:
     # Mirrors the real coordinator: own process group so the parent's killpg
     # reaches fork workers, and the shared block opened with track=False because
     # the front-end owns it.
@@ -48,7 +82,10 @@ def main(conn, shm_name: str, script=()) -> None:
     shm = shared_memory.SharedMemory(name=shm_name, track=False)
     child_index = shm.buf[0]
     shm.buf[0] = child_index + 1
-    conn.send({"ok": True, "event": "hello", "pid": os.getpid()})
+    conn.send({
+        "ok": True, "event": "hello", "pid": os.getpid(),
+        "manifest": fake_manifest(head), "manifest_error": None,
+    })
 
     # Only the first child misbehaves; replacements are healthy, so a test can
     # tell a successful restart from a crash loop.

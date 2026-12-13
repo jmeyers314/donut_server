@@ -1,9 +1,11 @@
 """Record what a deployment is running, and compare two such records.
 
 A manifest is the answer to "is production running what BTS validated?". It is
-captured from the environment of the process that builds it -- today the shell
-`donutManifest snapshot` runs in, later the server itself -- and saved as JSON,
-so a validated one can be committed and diffed against any host afterwards.
+captured from the environment of the process that builds it: either the shell
+`donutManifest snapshot` runs in, or each coordinator as it starts, which the
+server serves at GET /manifest. Saved as JSON, a validated one can be diffed
+against any host afterwards. Keep them outside the checkout: an untracked file
+there is itself a difference, and committing one moves HEAD.
 
 What it records, and how the diff treats each part:
 
@@ -21,6 +23,11 @@ What it records, and how the diff treats each part:
   resolves to. Must match; where it lives is informational.
 - **env**: the DONUT_SERVER_* variables, minus anything secret-looking.
   Informational, since paths and repos legitimately differ between hosts.
+- **config**: the hash of the task's full config dump, from a server only. It
+  is what the baseline resolved to on top of ts_wep's defaults, so it catches a
+  default that changed under an unchanged baseline file. Must match when both
+  sides have it; a shell snapshot, or a server that has not prepared an
+  exposure yet, has none, and the diff says it was not compared.
 """
 
 from __future__ import annotations
@@ -37,11 +44,17 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import urllib.error
+import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Optional
 
+from lsst.ts.donut_server import endpoint
+
 SCHEMA = 1
+
+FETCH_TIMEOUT_S = 30.0
 
 MISMATCH = "mismatch"
 INFO = "info"
@@ -192,9 +205,12 @@ def capture(
 ) -> dict:
     """Build a manifest of the calling process's environment.
 
-    The defaults describe the running interpreter, which is the point: the
-    server will call this to report what it actually loaded. The arguments
-    exist so the tests can point it at something else.
+    The defaults describe the running interpreter, which is the point: each
+    coordinator calls this as it starts, to report the code it actually loaded.
+    The arguments exist so the tests can point it at something else.
+
+    `config` is always None here. Only a server knows the task's resolved
+    config, and `combine` fills it in from there.
     """
     environ = os.environ if environ is None else environ
     prefix = sys.prefix if prefix is None else prefix
@@ -202,6 +218,7 @@ def capture(
     conda = capture_conda(prefix)
     return {
         "schema": SCHEMA,
+        "source": {"kind": "shell"},
         "captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "host": {
             "hostname": socket.gethostname(),
@@ -223,7 +240,59 @@ def capture(
             # DONUT_SERVER_DIR is eups's product dir, already in `products`.
             if k.startswith("DONUT_SERVER_") and k != "DONUT_SERVER_DIR" and not _SECRET_RE.search(k)
         },
+        "config": None,
     }
+
+
+def combine(flights: list[dict]) -> tuple[Optional[dict], list[str]]:
+    """One manifest for a server, from its flights' entries in GET /manifest.
+
+    Returns `(manifest, problems)`. The manifest is None whenever `problems` is
+    not empty: flights that loaded different code, or hold different configs,
+    are not one deployment, and a merged record would describe no real
+    process. Pass a single flight's entry to describe just that flight.
+
+    Each entry carries the manifest its coordinator captured at startup, and
+    the config it was last prepared with. Only current ones count: a manifest
+    from before the flight's last restart describes a process that is gone.
+    """
+    problems = []
+    current = []
+    for f in flights:
+        if f.get("manifest") is None or f.get("manifest_generation") != f.get("generation"):
+            why = f.get("manifest_error") or f"no current manifest (state {f.get('state')})"
+            problems.append(f"flight {f['index']}: {why}")
+        else:
+            current.append(f)
+    if not current:
+        return None, problems or ["the server has no flights"]
+
+    base = current[0]
+    for f in current[1:]:
+        for d in diff(base["manifest"], f["manifest"]):
+            if d.severity == MISMATCH:
+                problems.append(
+                    f"flight {f['index']} differs from flight {base['index']}: "
+                    f"{d.section} {d.name}: {d.detail}"
+                )
+
+    configs = [f["config"] for f in current if f.get("config") and not f["config"]["stale"]]
+    shas = sorted({c["dump_sha256"] for c in configs})
+    if len(shas) > 1:
+        problems.append(f"flights hold different configs: {', '.join(_short(s) for s in shas)}")
+
+    if problems:
+        return None, problems
+    combined = json.loads(json.dumps(base["manifest"]))
+    combined["source"] = {
+        "kind": "server",
+        "flights": [f["index"] for f in current],
+        "generations": [f["generation"] for f in current],
+    }
+    combined["config"] = (
+        {"dump_sha256": shas[0], "overrides": configs[0]["overrides"]} if shas else None
+    )
+    return combined, []
 
 
 # --- diff --------------------------------------------------------------------
@@ -307,6 +376,10 @@ def _diff_flat(section: str, a: dict, b: dict, severity: str) -> list[Difference
     return out
 
 
+def _override_content(overrides: list[dict]) -> list[dict]:
+    return [{k: v for k, v in o.items() if k != "name"} for o in overrides]
+
+
 def diff(a: dict, b: dict) -> list[Difference]:
     """Every difference between manifests `a` and `b`, in report order."""
     if a.get("schema") != b.get("schema"):
@@ -349,15 +422,38 @@ def diff(a: dict, b: dict) -> list[Difference]:
             out.append(Difference("baseline", "resolved", INFO, f"{ba['resolved']} -> {bb['resolved']}"))
 
     out.extend(_diff_flat("env", a["env"], b["env"], INFO))
+
+    # .get: a manifest from before the config section existed has neither key.
+    ca, cb = a.get("config"), b.get("config")
+    if ca and cb:
+        if ca["dump_sha256"] != cb["dump_sha256"]:
+            detail = f"{_short(ca['dump_sha256'])} -> {_short(cb['dump_sha256'])}"
+            out.append(Difference("config", "dump_sha256", MISMATCH, detail))
+        # Without `name`: for the baseline that is the file's absolute path,
+        # which differs between hosts holding the same file.
+        if _override_content(ca["overrides"]) != _override_content(cb["overrides"]):
+            detail = f"{len(ca['overrides'])} -> {len(cb['overrides'])} overrides"
+            out.append(Difference("config", "overrides", INFO, detail))
+    elif ca or cb:
+        # Not a mismatch, but never silent either: a "MATCH" that skipped the
+        # config should say so.
+        missing = "A" if cb else "B"
+        out.append(
+            Difference(
+                "config", "dump_sha256", INFO,
+                f"not compared: {missing} has no config (a shell snapshot, or a "
+                "server that has not prepared an exposure yet)",
+            )
+        )
     return out
 
 
 def format_report(a: dict, b: dict, label_a: str, label_b: str, diffs: list[Difference]) -> str:
-    lines = [
-        f"A: {label_a}  ({a['host']['hostname']}, {a['captured_at']})",
-        f"B: {label_b}  ({b['host']['hostname']}, {b['captured_at']})",
-        "",
-    ]
+    def where(m: dict) -> str:
+        kind = (m.get("source") or {}).get("kind", "shell")
+        return f"{m['host']['hostname']}, {kind}, {m['captured_at']}"
+
+    lines = [f"A: {label_a}  ({where(a)})", f"B: {label_b}  ({where(b)})", ""]
     section = None
     for d in diffs:
         if d.section != section:
@@ -382,14 +478,69 @@ def _load(path: str) -> dict:
         return json.load(f)
 
 
+def fetch(url: str, token: Optional[str]) -> dict:
+    """GET /manifest from the server at `url`.
+
+    The token is only needed off-host: loopback callers are exempt, which
+    includes anyone coming through an ssh tunnel.
+    """
+    request = urllib.request.Request(url.rstrip("/") + "/manifest")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as resp:
+        return json.load(resp)
+
+
+def _snapshot_server(args: argparse.Namespace) -> Optional[dict]:
+    """The server's manifest, or None after reporting why there is none."""
+    try:
+        body = fetch(args.server, args.token)
+    except (urllib.error.URLError, OSError) as exc:
+        print(f"could not fetch {args.server}/manifest: {exc}", file=sys.stderr)
+        return None
+    if args.flight is None:
+        combined, problems = body["manifest"], body["problems"]
+    else:
+        chosen = [f for f in body["flights"] if f["index"] == args.flight]
+        if not chosen:
+            print(f"no flight {args.flight}; have {[f['index'] for f in body['flights']]}", file=sys.stderr)
+            return None
+        combined, problems = combine(chosen)
+    if combined is None:
+        print("the server's flights do not make one manifest:", file=sys.stderr)
+        for p in problems:
+            print(f"  {p}", file=sys.stderr)
+        if args.flight is None and len(body["flights"]) > 1:
+            print("use --flight N to record one flight on its own", file=sys.stderr)
+    return combined
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="donutManifest.py",
         description="Record the deployed environment, or compare two records.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    snap = sub.add_parser("snapshot", help="Write a manifest of the current shell's environment.")
+    snap = sub.add_parser(
+        "snapshot",
+        help="Write a manifest of this shell's environment, or of a running server.",
+        description="Write a manifest of this shell's environment, or with "
+        "--server, of what a running server's coordinators loaded. Exit 2 if the "
+        "server cannot give one.",
+    )
     snap.add_argument("-o", "--output", help="Write to this file instead of stdout.")
+    snap.add_argument(
+        "--server",
+        nargs="?",
+        const=endpoint.DEFAULT_HOST,
+        help=f"Read GET /manifest from this server instead (default: {endpoint.DEFAULT_HOST}).",
+    )
+    snap.add_argument(
+        "--token",
+        default=os.environ.get("DONUT_SERVER_TOKEN"),
+        help="Bearer token, for a server off this host (default: $DONUT_SERVER_TOKEN).",
+    )
+    snap.add_argument("--flight", type=int, help="With --server, record only this flight.")
     dif = sub.add_parser(
         "diff",
         help="Compare two manifests; exit 1 on any mismatch.",
@@ -401,7 +552,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "snapshot":
-        text = json.dumps(capture(), indent=1, sort_keys=True) + "\n"
+        if args.flight is not None and args.server is None:
+            parser.error("--flight needs --server")
+        m = capture() if args.server is None else _snapshot_server(args)
+        if m is None:
+            return 2
+        text = json.dumps(m, indent=1, sort_keys=True) + "\n"
         if args.output:
             with open(args.output, "w") as f:
                 f.write(text)
