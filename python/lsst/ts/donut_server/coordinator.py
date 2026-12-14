@@ -65,6 +65,8 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing import shared_memory
 from typing import Any, NamedTuple
@@ -98,6 +100,7 @@ from lsst.daf.butler import (
     Quantum,
 )
 from lsst.daf.butler.formatters.parquet import arrow_to_astropy, astropy_to_arrow
+from lsst.daf.butler.logging import ButlerMDC, JsonLogFormatter
 from lsst.pipe.base import QuantumContext
 from lsst.pipe.base._quantumContext import ExecutionResources
 from lsst.pipe.base.configOverrides import ConfigOverrides
@@ -879,6 +882,11 @@ def selection_path(job_id: str, kind: str, directory: str | None = None) -> str:
     return os.path.join(directory or stamp_dir(), f"{job_id}.{kind}.parquet")
 
 
+def job_log_path(job_id: str, directory: str | None = None) -> str:
+    """Where `job_id`'s own log lives; see `job_log`."""
+    return os.path.join(directory or stamp_dir(), f"{job_id}.log.json")
+
+
 def plot_dir(job_id: str, directory: str | None = None) -> str:
     """Where `job_id`'s rendered PNGs live.
 
@@ -1380,6 +1388,9 @@ def run_job(job_id: str, exposures: dict, num_workers: int | None = None) -> dic
 
     bundle = build_quantum_context(exposures, calib, num_workers)
     _, task = require_task()
+    # The quantum's data id, now that there is one, as `pipetask` labels it.
+    # Set before runQuantum, so the fork workers inherit it.
+    ButlerMDC.MDC("LABEL", f"{TASK_LABEL}:{bundle.output_refs_by_name['cornerResults'].dataId}")
 
     # The task forks its own cutout and WF-fit pools internally.
     #
@@ -1499,7 +1510,80 @@ def configure_logging() -> str:
     root = logging.getLogger()
     root.addHandler(handler)
     root.setLevel(logging.INFO)
+    _install_mdc()
     return path
+
+
+# The label `pipetask` would give this task, and so the dataset type its log
+# would be stored as (`donutBlitzCorner_log`).
+TASK_LABEL = DonutBlitzCornerTask._DefaultName
+
+_MDC_INSTALLED = False
+
+
+def _install_mdc() -> None:
+    """Have every log record carry the butler's MDC, as `pipetask` does.
+
+    Guarded because the installer is not idempotent: each call wraps whatever
+    factory is current, so a second call would wrap the first.
+    """
+    global _MDC_INSTALLED
+    if not _MDC_INSTALLED:
+        ButlerMDC.add_mdc_log_record_factory()
+        _MDC_INSTALLED = True
+
+
+@contextmanager
+def job_log(job_id: str) -> Iterator[None]:
+    """Capture one job's log records to `job_log_path(job_id)`.
+
+    The format is `pipetask`'s streaming one: a `JsonLogFormatter` record per
+    line, which `lsst.daf.butler.ButlerLogRecords.from_file` reads, and which a
+    butler could ingest as this task's `_log` dataset. With `pipetask`'s MDC
+    too: `RUN`, and a `LABEL` that `run_job` extends with the visit once it is
+    known. Each record's `asctime` is UTC to the microsecond.
+
+    A file handler rather than an in-memory one, because most of a job's log
+    comes from the task's fork workers, which a handler in this process never
+    sees: a worker inherits this handler across the fork and appends to the
+    same file, for the reasons `configure_logging` gives. `pipetask` streams
+    for the same reason.
+
+    Written as `.tmp` and renamed on the way out, so the final name only ever
+    names a whole job's log. A coordinator killed mid-job leaves the `.tmp`,
+    which is then the one record of what it was doing.
+
+    A failure is logged here, with its traceback, because the command loop
+    only reports it to the front-end: otherwise the one log that should
+    explain a failed job would not mention it. A log that cannot be opened
+    costs the job its log, never the job itself.
+    """
+    _install_mdc()
+    final = job_log_path(job_id)
+    tmp = final + ".tmp"
+    root = logging.getLogger()
+    try:
+        handler = logging.FileHandler(tmp, mode="a")
+    except OSError:
+        _log.exception("job %s: cannot open its log at %s; running without", job_id, tmp)
+        yield
+        return
+    handler.setFormatter(JsonLogFormatter())
+    root.addHandler(handler)
+    try:
+        with ButlerMDC.set_mdc({"LABEL": TASK_LABEL, "RUN": RUN}):
+            try:
+                yield
+            except Exception:
+                _log.exception("job %s: failed", job_id)
+                raise
+    finally:
+        root.removeHandler(handler)
+        handler.close()
+        try:
+            os.replace(tmp, final)
+        except OSError:
+            _log.exception("job %s: could not finish its log at %s", job_id, final)
 
 
 def _run_deferred() -> None:
@@ -1934,15 +2018,17 @@ def coordinator_main(conn, shm_name: str) -> None:
                     conn.send({"ok": False, "error": str(exc), "kind": _error_kind(exc)})
             elif cmd == "push":
                 try:
-                    prepared_key = command.get("prepared_key")
-                    if prepared_key is not None:
-                        # Reactivates the job's own entry -- reloading it first if
-                        # it was evicted since prepare -- rather than running
-                        # whatever entry a later prepare happened to leave active.
-                        ensure_prepared_for_push(tuple(prepared_key))
-                    result = run_push(
-                        command["job_id"], command["layout"], command.get("num_workers")
-                    )
+                    with job_log(command["job_id"]):
+                        prepared_key = command.get("prepared_key")
+                        if prepared_key is not None:
+                            # Reactivates the job's own entry -- reloading it
+                            # first if it was evicted since prepare -- rather
+                            # than running whatever entry a later prepare
+                            # happened to leave active.
+                            ensure_prepared_for_push(tuple(prepared_key))
+                        result = run_push(
+                            command["job_id"], command["layout"], command.get("num_workers")
+                        )
                     conn.send({"ok": True, "result": result})
                 except Exception as exc:
                     conn.send({"ok": False, "error": str(exc)})
@@ -1965,17 +2051,19 @@ def coordinator_main(conn, shm_name: str) -> None:
                     conn.send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             elif cmd == "ingest":
                 try:
-                    prepared_key = command.get("prepared_key")
-                    if prepared_key is not None:
-                        # The same wrong-config guard the push path needs, and
-                        # for the same reason: a second prepare must not be able
-                        # to retarget the config this job runs against.
-                        ensure_prepared_for_push(tuple(prepared_key))
-                    result = run_ingest(
-                        command["job_id"],
-                        command["directory"],
-                        command.get("num_workers"),
-                    )
+                    with job_log(command["job_id"]):
+                        prepared_key = command.get("prepared_key")
+                        if prepared_key is not None:
+                            # The same wrong-config guard the push path needs,
+                            # and for the same reason: a second prepare must
+                            # not be able to retarget the config this job runs
+                            # against.
+                            ensure_prepared_for_push(tuple(prepared_key))
+                        result = run_ingest(
+                            command["job_id"],
+                            command["directory"],
+                            command.get("num_workers"),
+                        )
                     conn.send({"ok": True, "result": result})
                 except Exception as exc:
                     conn.send({"ok": False, "error": str(exc)})

@@ -96,6 +96,19 @@ time — the Zernikes a client waits for are served from the front-end's memory 
 off disk, so losing a stamp file costs only the stamps. A stray `.parquet.tmp` is the debris of a
 coordinator killed mid-write and can go too.
 
+Each job also leaves `<job_id>.log.json`, about 225 KB: that job's log records alone, including
+those from the task's fork workers, in the format `pipetask` writes a task's `_log` dataset in.
+Each line is one JSON record with a UTC `asctime` to the microsecond, and an MDC whose `LABEL`
+names the visit once it is known. The stack reads it whole:
+
+```python
+from lsst.daf.butler.logging import ButlerLogRecords
+records = ButlerLogRecords.from_file("stamps/<job_id>.log.json")
+```
+
+A `.log.json.tmp` is the log of a job whose coordinator died mid-job, so it is worth reading
+before deleting. A failed job's log ends with the error and its traceback.
+
 ```zsh
 export DONUT_SERVER_RAW_DIR=$PWD/raw
 export DONUT_SERVER_STAMP_DIR=$PWD/stamps
