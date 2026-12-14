@@ -575,10 +575,41 @@ ordinary state for the ~17 s after a job reports DONE, exactly as `/result/<job_
 - `GET /result/<job_id>/plot/<name>?size=full|thumb` — the PNG. `name` is one of `donut`,
   `wavefront`, `selection`.
 
+## Deployment manifest
+
+`donutManifest.py` records what a deployment is running, so a production host can be checked
+against the one BTS validated. It is informational only: nothing reads a manifest to decide
+anything.
+
+```zsh
+bin/donutManifest.py snapshot -o ~/manifests/BTS-2026-12-11.json          # this shell's environment
+bin/donutManifest.py snapshot --server -o ~/manifests/SUMMIT-2026-12-11.json   # the running server
+bin/donutManifest.py diff ~/manifests/BTS-2026-12-11.json ~/manifests/SUMMIT-2026-12-11.json
+```
+
+`diff` exits 0 if nothing that must match differs, and 1 otherwise. What must match:
+- every set-up eups product, by eups version or, for a `setup -kr` checkout, by git HEAD plus a
+  hash of its uncommitted and untracked changes
+- the rubin-env version, every conda package, and anything pip installed into the env
+- the baseline config file's contents
+- with `--server` on both sides, the hash of the task's full resolved config
+
+Paths, the `DONUT_SERVER_*` variables, and branch names are reported but never fail it.
+
+`--server` reads `GET /manifest`. Each coordinator captures a manifest as it starts, so it
+describes the code that process imported, which a later `git pull` does not change. A server
+whose flights disagree, e.g. one respawned after a pull, has no single manifest: `snapshot`
+exits 2 and lists the differences, and `--flight N` records one flight. The config hash appears
+only after the server has prepared an exposure, so take a validated snapshot after one.
+
+Keep manifests outside the checkout. An untracked file there is itself a difference, and
+committing one moves HEAD. An untracked file larger than 4 MB is compared by size alone, and a
+coordinator gives up on its manifest after 30 s rather than delay its startup further.
+
 ## Verification
 
 ```zsh
-python -m pytest tests/ -q                      # 353 tests; the 49 that read the input
+python -m pytest tests/ -q                      # 387 tests; the 49 that read the input
                                                 # repo skip unless
                                                 # DONUT_SERVER_INPUT_BUTLER is set (its
                                                 # search path must hold the default
