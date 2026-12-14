@@ -1501,12 +1501,16 @@ def configure_logging() -> str:
     """
     path = logtail.log_path()
     handler = logging.FileHandler(path, mode="a")
-    handler.setFormatter(
-        logging.Formatter(
-            "%(asctime)s pid=%(process)-6d %(levelname)-7s %(name)s: %(message)s",
-            datefmt="%H:%M:%S",
-        )
+    # UTC with the date and milliseconds, e.g. 2026-12-14T19:13:00.644Z, so a
+    # line can be set against the camera's own clock. No datefmt: the
+    # millisecond format is only applied when there is none.
+    formatter = logging.Formatter(
+        "%(asctime)s pid=%(process)-6d %(levelname)-7s %(name)s: %(message)s"
     )
+    formatter.converter = time.gmtime
+    formatter.default_time_format = "%Y-%m-%dT%H:%M:%S"
+    formatter.default_msec_format = "%s.%03dZ"
+    handler.setFormatter(formatter)
     root = logging.getLogger()
     root.addHandler(handler)
     root.setLevel(logging.INFO)

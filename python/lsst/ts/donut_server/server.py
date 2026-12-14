@@ -95,8 +95,8 @@ CLOSE_LOCK_WAIT_S = 2.0
 
 # JobRecord.created_at is time.monotonic(), which has no defined epoch. Captured
 # once here so the dashboard can render a wall clock, which it needs because the
-# pipeline log's datefmt is "%H:%M:%S" (coordinator.py:613) -- time only, no date
-# -- so lining a job up with its log lines takes a clock, not an age.
+# pipeline log is stamped with UTC wall-clock times (configure_logging), so
+# lining a job up with its log lines takes a clock, not an age.
 _BOOT_WALL = time.time() - time.monotonic()
 
 # /proc/<pid>/statm counts pages, not bytes. Resolved once: it cannot change.
