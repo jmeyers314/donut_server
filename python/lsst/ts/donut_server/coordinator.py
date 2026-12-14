@@ -1967,11 +1967,13 @@ def coordinator_main(conn, shm_name: str) -> None:
     # What this process loaded, for GET /manifest. Here rather than in the
     # front-end because spawn re-imports from disk: a flight respawned after a
     # `git pull` runs the new HEAD, and only it can say so. Never fatal -- the
-    # manifest is information, and a git hiccup must not cost a flight. Safe
+    # manifest is information, and a git hiccup must not cost a flight -- and
+    # time-bounded for the same reason, since the hello waits on it. Safe
     # before the task's forks for the same reason as the warm-up: subprocess
     # starts no thread on POSIX.
     try:
-        env_manifest, manifest_error = manifest.capture(), None
+        env_manifest = manifest.capture(timeout=manifest.CAPTURE_TIMEOUT_S)
+        manifest_error = None
     except Exception as exc:
         env_manifest, manifest_error = None, f"{type(exc).__name__}: {exc}"
 

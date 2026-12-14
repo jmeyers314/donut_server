@@ -44,6 +44,7 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -63,9 +64,19 @@ INFO = "info"
 # so it would only ever show up as an unverifiable product.
 _SKIP_PRODUCTS = {"eups"}
 
-# Manifests are meant to be committed, and DONUT_SERVER_TOKEN is exactly the
-# kind of variable that would otherwise end up in one.
+# Manifests are meant to be saved and shared, and DONUT_SERVER_TOKEN is
+# exactly the kind of variable that would otherwise end up in one.
 _SECRET_RE = re.compile(r"TOKEN|SECRET|PASS|KEY", re.IGNORECASE)
+
+# Untracked files up to this size are hashed; larger ones are identified by
+# size alone. Code never comes this big, and a data file left in a checkout
+# must not cost every coordinator start a read of it.
+UNTRACKED_HASH_MAX_BYTES = 4 * 1024 * 1024
+
+# The longest a coordinator's capture may take. It runs ahead of the hello the
+# front-end waits server.HELLO_TIMEOUT_S (120 s) for, so a slow filesystem
+# must cost the manifest, never the flight. The CLI passes no limit.
+CAPTURE_TIMEOUT_S = 30.0
 
 
 # --- capture -----------------------------------------------------------------
@@ -83,10 +94,29 @@ def parse_setup_var(value: str) -> Optional[tuple[str, str]]:
     return parts[0], parts[1]
 
 
-def _git(path: str, *args: str) -> bytes:
-    return subprocess.run(
-        ["git", "-C", path, *args], check=True, capture_output=True
-    ).stdout
+def _remaining(deadline: Optional[float]) -> Optional[float]:
+    """Seconds left before `deadline` (a time.monotonic()), None if unlimited.
+
+    Raises TimeoutError once it has passed.
+    """
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("manifest capture ran out of time")
+    return left
+
+
+def _git(path: str, *args: str, deadline: Optional[float] = None) -> bytes:
+    try:
+        return subprocess.run(
+            ["git", "-C", path, *args],
+            check=True,
+            capture_output=True,
+            timeout=_remaining(deadline),
+        ).stdout
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"manifest capture ran out of time in git {args[0]}") from exc
 
 
 def _sha256_file(path: str) -> str:
@@ -100,25 +130,38 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def git_state(path: str) -> Optional[dict]:
+def _untracked_id(path: str, deadline: Optional[float]) -> str:
+    """An untracked file's identity: its sha256, or `size:<bytes>` if large."""
+    _remaining(deadline)
+    if not os.path.islink(path):
+        size = os.path.getsize(path)
+        if size > UNTRACKED_HASH_MAX_BYTES:
+            return f"size:{size}"
+    return _sha256_file(path)
+
+
+def git_state(path: str, deadline: Optional[float] = None) -> Optional[dict]:
     """HEAD, branch and uncommitted changes of the checkout at `path`.
 
     None if `path` is not inside a git work tree. Untracked files count as
     changes -- a new module is as much a code change as an edited one -- but
-    ignored ones do not, so build products and data trees stay out.
+    ignored ones do not, so build products and data trees stay out. A large
+    untracked file is identified by its size only; see
+    UNTRACKED_HASH_MAX_BYTES.
+
+    Raises TimeoutError if `deadline` (a time.monotonic()) passes first.
     """
     try:
-        top = _git(path, "rev-parse", "--show-toplevel").decode().strip()
+        top = _git(path, "rev-parse", "--show-toplevel", deadline=deadline).decode().strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
         return None
-    head = _git(top, "rev-parse", "HEAD").decode().strip()
-    branch = _git(top, "rev-parse", "--abbrev-ref", "HEAD").decode().strip()
-    diff = _git(top, "diff", "HEAD", "--binary")
+    head = _git(top, "rev-parse", "HEAD", deadline=deadline).decode().strip()
+    branch = _git(top, "rev-parse", "--abbrev-ref", "HEAD", deadline=deadline).decode().strip()
+    diff = _git(top, "diff", "HEAD", "--binary", deadline=deadline)
+    names = _git(top, "ls-files", "--others", "--exclude-standard", "-z", deadline=deadline)
     untracked = {
-        name: _sha256_file(os.path.join(top, name))
-        for name in _git(top, "ls-files", "--others", "--exclude-standard", "-z")
-        .decode()
-        .split("\0")
+        name: _untracked_id(os.path.join(top, name), deadline)
+        for name in names.decode().split("\0")
         if name
     }
     return {
@@ -130,7 +173,7 @@ def git_state(path: str) -> Optional[dict]:
     }
 
 
-def capture_products(environ: Mapping[str, str]) -> dict:
+def capture_products(environ: Mapping[str, str], deadline: Optional[float] = None) -> dict:
     """One record per set-up eups product, keyed by product name."""
     products = {}
     for key, value in environ.items():
@@ -144,7 +187,7 @@ def capture_products(environ: Mapping[str, str]) -> dict:
             continue
         if version.startswith("LOCAL:"):
             path = version[len("LOCAL:"):]
-            products[name] = {"source": "local", "dir": path, "git": git_state(path)}
+            products[name] = {"source": "local", "dir": path, "git": git_state(path, deadline)}
         else:
             products[name] = {
                 "source": "eups",
@@ -202,6 +245,7 @@ def capture(
     environ: Optional[Mapping[str, str]] = None,
     prefix: Optional[str] = None,
     site_packages: Optional[str] = None,
+    timeout: Optional[float] = None,
 ) -> dict:
     """Build a manifest of the calling process's environment.
 
@@ -211,7 +255,11 @@ def capture(
 
     `config` is always None here. Only a server knows the task's resolved
     config, and `combine` fills it in from there.
+
+    With `timeout`, raises TimeoutError rather than run past it. Only the
+    checkouts can be slow, so only they are bounded.
     """
+    deadline = None if timeout is None else time.monotonic() + timeout
     environ = os.environ if environ is None else environ
     prefix = sys.prefix if prefix is None else prefix
     site_packages = sysconfig.get_paths()["purelib"] if site_packages is None else site_packages
@@ -230,7 +278,7 @@ def capture(
             "conda_prefix": prefix,
             "eups_path": environ.get("EUPS_PATH"),
         },
-        "products": capture_products(environ),
+        "products": capture_products(environ, deadline),
         "conda": conda,
         "pip": capture_pip(site_packages),
         "baseline": capture_baseline(environ),

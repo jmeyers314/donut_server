@@ -341,3 +341,30 @@ def test_overrides_compare_by_content_not_by_where_the_file_lives() -> None:
     assert manifest.diff(a, with_baseline("/home/b/configs/unpaired.py", "9f72b10cd5d4")) == []
     changed = with_baseline("/home/a/configs/unpaired.py", "000000000000")
     assert _severities(manifest.diff(a, changed)) == [("config", "overrides", INFO)]
+
+
+# --- bounding the capture ----------------------------------------------------
+
+
+def test_a_large_untracked_file_is_identified_by_size_not_read(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(manifest, "UNTRACKED_HASH_MAX_BYTES", 10)
+    repo = _make_repo(tmp_path / "ts_wep")
+    (repo / "small.py").write_text("y = 1\n")
+    (repo / "big.fits").write_bytes(b"\0" * 100)
+    untracked = manifest.git_state(str(repo))["untracked"]
+    assert untracked["big.fits"] == "size:100"
+    assert len(untracked["small.py"]) == 64
+
+
+def test_a_capture_past_its_deadline_raises_rather_than_runs_on(tmp_path: Path) -> None:
+    import time
+
+    import pytest
+
+    repo = _make_repo(tmp_path / "ts_wep")
+    with pytest.raises(TimeoutError):
+        manifest.git_state(str(repo), deadline=time.monotonic() - 1)
+    # And with time to spare, the same capture completes.
+    assert manifest.git_state(str(repo), deadline=time.monotonic() + 60) is not None
