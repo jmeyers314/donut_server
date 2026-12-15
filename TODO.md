@@ -2,6 +2,24 @@
 
 Scratch list, arbitrary order.
 
+- [ ] **Drop `ComponentReadingButler` once pipe_base is fixed** — it works
+      around a bug in upstream `InMemoryLimitedButler.get`, which rebinds its
+      `ref` argument to the stored composite (`(ref, handle) = entry`) and so
+      drops the component: no component read works through upstream's class.
+      ts_wep's corner task makes two from DM-57486 on (the band and visit
+      info, off the first deferred raw handle), so the new ts_wep is what
+      needs this. An older ts_wep makes none and never reaches it, so dropping
+      support for old ts_wep does *not* make it removable.
+
+      The trigger is the stack instead:
+      `tests/test_component_reads.py::test_upstream_still_drops_the_component`
+      starts failing once the pipe_base we run on fixes `get`. Then: delete
+      the class from `coordinator.py`, point `build_quantum_context` back at
+      `InMemoryLimitedButler`, drop the `StorageClass` import, and either
+      delete `test_component_reads.py` or keep its component-read tests
+      against the upstream class, as a check the fix stays fixed. Upstream
+      report: not filed yet.
+
 - [ ] **Rename `/ingest`** — it suggests `butler ingest-raws`, registering files
       into a repo, which is not what it does: it touches no registry and writes
       nothing. The in-memory butler it appears to name is built in `run_job`,
@@ -187,7 +205,7 @@ Scratch list, arbitrary order.
       `protocol.py`, `exposure_codec.py`, `daq.py`, `clamp_threads.py`,
       `tmpfs.py`, `endpoint.py`, `imgtypes.py`, `replay.py`, and
       `test_protocol.py`, `test_exposure_codec.py`, `test_daq.py`,
-      `test_tmpfs.py`, `test_replay.py`.
+      `test_tmpfs.py`, `test_replay.py`, `test_component_reads.py`.
 
       Three gotchas. The hook's `mypy` runs in its own virtualenv, so afw and
       numpy become `Any` and it is the weaker check — run the environment's

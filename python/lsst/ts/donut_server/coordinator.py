@@ -99,6 +99,7 @@ from lsst.daf.butler import (
     DatasetType,
     DimensionUniverse,
     Quantum,
+    StorageClass,
 )
 from lsst.daf.butler.formatters.parquet import arrow_to_astropy, astropy_to_arrow
 from lsst.daf.butler.logging import ButlerMDC, JsonLogFormatter
@@ -1043,6 +1044,69 @@ def reconstruct_exposures(layout: list) -> dict[str, Any]:
             sub_view.release()
 
 
+class ComponentReadingButler(InMemoryLimitedButler):
+    """`InMemoryLimitedButler`, with the component reads its ``get`` drops.
+
+    Upstream's ``get`` rebinds its ``ref`` argument to the *stored* composite
+    ref before reading the component name off it, so every component read --
+    a deferred handle's ``get(component="visitInfo")``, or a component ref --
+    reaches the stored handle with no component and fails trying to coerce the
+    whole ``ExposureF`` to the component's type.
+
+    ts_wep's corner task reads two raw header components this way from
+    DM-57486 on, through the deferred ``raws`` handles, and reads none before
+    it.  This only intercepts a component read with no parameters, so for an
+    older ts_wep it is never reached and behaves exactly as upstream; and it
+    uses only public API -- the composite through the unmodified ``get``, then
+    the component off that -- so it stays correct if pipe_base fixes the bug.
+
+    It can go once pipe_base *is* fixed -- not when old ts_wep is dropped,
+    since it is the new ts_wep that needs it.  A canary test flags the fix;
+    see the TODO.md entry for that and the revert steps.
+    """
+
+    def get(
+        self,
+        ref: DatasetRef,
+        /,
+        *,
+        parameters: dict[str, Any] | None = None,
+        storageClass: StorageClass | str | None = None,
+    ) -> Any:
+        """Read ``ref``, extracting its component when it names one.
+
+        Parameters
+        ----------
+        ref : `lsst.daf.butler.DatasetRef`
+            The dataset, or a component of one, to read.
+        parameters : `dict`, optional
+            Read parameters.  A component read with parameters is left to
+            upstream unchanged, since nothing here needs one.
+        storageClass : `lsst.daf.butler.StorageClass` or `str`, optional
+            Storage class to return the result as.
+
+        Returns
+        -------
+        object
+            The dataset or component, as a private copy.
+        """
+        if not ref.isComponent() or parameters:
+            return super().get(ref, parameters=parameters, storageClass=storageClass)
+        composite_ref = ref.makeCompositeRef()
+        # Already a private copy: upstream copies on every get.
+        composite = super().get(composite_ref)
+        delegate = composite_ref.datasetType.storageClass.delegate()
+        component = delegate.getComponent(composite, ref.datasetType.component())
+        if storageClass is None:
+            return component
+        return_class = (
+            self.storageClasses.getStorageClass(storageClass)
+            if isinstance(storageClass, str)
+            else storageClass
+        )
+        return return_class.coerce_type(component)
+
+
 def build_quantum_context(
     exposures: dict[str, Any], calib: CalibSet, num_workers: int | None = None
 ) -> QuantumBundle:
@@ -1166,8 +1230,9 @@ def build_quantum_context(
     # shares the CalibSet objects rather than copying them. The deep copy lands
     # on get() instead (copy=True is hardcoded in InMemoryLimitedButler.put),
     # which means a fork worker calling butlerQC.get() materializes its own
-    # ~100 MB copy -- CoW buys nothing on that path.
-    butler = InMemoryLimitedButler(universe, list(dtypes.values()))
+    # ~100 MB copy -- CoW buys nothing on that path.  ComponentReadingButler
+    # rather than the upstream class: see its docstring.
+    butler = ComponentReadingButler(universe, list(dtypes.values()))
     t0 = time.perf_counter()
     for ref, obj in payload.items():
         butler.put(obj, ref)
