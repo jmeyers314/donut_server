@@ -1434,8 +1434,8 @@ def run_job(job_id: str, exposures: dict, num_workers: int | None = None) -> dic
     identical either way.
     """
     t_total = time.perf_counter()
-    # The only delimiter between one job's log lines and the next's, since the
-    # task's own logging knows nothing about jobs.
+    # Where a job begins in the shared log, which every flight writes and whose
+    # other lines know nothing about jobs.
     _log.info("job %s: starting", job_id)
 
     # physicalLabel, not bandLabel: band is a 6-valued coarsening of the filter,

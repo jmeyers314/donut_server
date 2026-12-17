@@ -1,4 +1,4 @@
-"""Bounded reads of the pipeline log, for the monitoring dashboard.
+"""Bounded reads of the pipeline logs, for the dashboard and results pages.
 
 Imported by both processes: the coordinator for `log_path` (it owns the writer),
 the front-end for the read helpers. Stdlib only, and deliberately so -- importing
@@ -21,10 +21,6 @@ DEFAULT_TAIL_BYTES = 64 * 1024
 MIN_TAIL_BYTES = 4 * 1024
 MAX_TAIL_BYTES = 1024 * 1024
 
-# How far back a per-job slice looks for its marker. ~200 jobs at 40 KB each.
-SLICE_SEARCH_BYTES = 8 * 1024 * 1024
-# Cap on one job's returned slice: a crash-looping job emits far more than 40 KB.
-SLICE_MAX_BYTES = 512 * 1024
 # Cap on how much of a job's own JSON log is read. A real one is ~225 KB; a
 # crash-looping job's has no bound.
 JOB_LOG_MAX_BYTES = 4 * 1024 * 1024
@@ -36,12 +32,6 @@ _ANSI = re.compile(rb"\x1b\[[0-9;]*m")
 # The same, for a job's JSON log, where the escape arrives encoded as \u001b and
 # so can only be stripped after decoding.
 _ANSI_TEXT = re.compile(r"\x1b\[[0-9;]*m")
-
-# The only per-job delimiter in the file (coordinator.py:472). The task's own
-# logging knows nothing about jobs.
-_MARKER_SUFFIX = b": starting"
-# A restart also ends a job's output (coordinator.py:659).
-_RESTART_MARKER = b"coordinator ready, pid"
 
 
 def log_path() -> str:
@@ -106,59 +96,6 @@ def tail(n_bytes: int = DEFAULT_TAIL_BYTES) -> dict:
         "returned_bytes": len(data),
         "truncated": start > 0,
         "text": _clean(data),
-    }
-
-
-def job_slice(job_id: str) -> dict:
-    """The log lines one job produced, cut between its marker and the next.
-
-    `job_id` reaches neither the filesystem nor a regex -- it is only ever a
-    literal needle for bytes.rfind -- so it needs no validation.
-    """
-    try:
-        path, size, start, data = _read_tail(SLICE_SEARCH_BYTES)
-    except FileNotFoundError:
-        return {"path": log_path(), "exists": False, "job_id": job_id, "found": False}
-
-    base = {
-        "path": path,
-        "exists": True,
-        "size": size,
-        "job_id": job_id,
-        "searched_bytes": len(data),
-    }
-
-    needle = b"job " + job_id.encode() + _MARKER_SUFFIX
-    # The last occurrence: job ids are uuid4 (server.py:792), so this is
-    # unambiguous even across runs appended to the same file.
-    i = data.rfind(needle)
-    if i < 0:
-        # Not an error: any job older than the search window has no slice, and an
-        # operator hits that routinely.
-        return {**base, "found": False}
-
-    begin = data.rfind(b"\n", 0, i) + 1
-    after = i + len(needle)
-    end = data.find(_MARKER_SUFFIX, after)
-    if end < 0:
-        end = data.find(_RESTART_MARKER, after)
-    if end < 0:
-        end = len(data)
-    else:
-        end = data.rfind(b"\n", 0, end) + 1
-
-    truncated = end - begin > SLICE_MAX_BYTES
-    if truncated:
-        end = begin + SLICE_MAX_BYTES
-
-    return {
-        **base,
-        "found": True,
-        "start": start + begin,
-        "end": start + end,
-        "returned_bytes": end - begin,
-        "truncated": truncated,
-        "text": _clean(data[begin:end]),
     }
 
 

@@ -109,10 +109,11 @@ records = ButlerLogRecords.from_file("stamps/<job_id>.log.json")
 A `.log.json.tmp` is the log of a job whose coordinator died mid-job, so it is worth reading
 before deleting. A failed job's log ends with the error and its traceback.
 
-The results page shows this log as text, under **log**, from `GET /admin/result/<job_id>/log`
-(falling back to the `.tmp`, and reading the last 4 MB of a larger file). The dashboard's own
-*current job* log tab is a different thing: a slice of the shared `donut_server.log`, which every
-flight writes, so with two flights it mixes in the other lane's lines.
+The results page shows this log as text, under **log**, and so does the dashboard's *current job*
+log tab, both from `GET /admin/result/<job_id>/log` (falling back to the `.tmp`, and reading the
+last 4 MB of a larger file). It covers the push (or the DAQ ingest) and nothing either side: a job
+still `PREPARED` has none, and the stamp writes after the reply are only in the shared
+`donut_server.log`.
 
 ```zsh
 export DONUT_SERVER_RAW_DIR=$PWD/raw

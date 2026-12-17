@@ -3217,28 +3217,17 @@ def admin_result_rows(
     return body
 
 
-@app.get("/admin/log/{job_id}", dependencies=[Depends(check_auth)])
-def admin_log_job(response: Response, job_id: str):
-    """The log lines one job produced.
-
-    A job with no slice answers 200 with found=false rather than 404: any job
-    older than the search window legitimately has none, and that is not an error
-    about the job.
-    """
-    response.headers.update(_NO_STORE)
-    return logtail.job_slice(job_id)
-
-
 @app.get("/admin/result/{job_id}/log", dependencies=[Depends(check_auth)])
 def admin_result_log(response: Response, job_id: str):
-    """One job's own log, for the results page: the `<job_id>.log.json` the
-    coordinator writes beside the job's result table, rendered as text.
+    """One job's own log, for the results page and the dashboard's current-job
+    tab: the `<job_id>.log.json` the coordinator writes beside the job's result
+    table, rendered as text.
 
-    Not /admin/log/{job_id}, which cuts the job out of the shared log between its
-    "starting" marker and the next one. Every flight writes that file, so with
-    two lanes the slice picks up the other lane's lines and ends when the other
-    lane starts a job. This file holds the job's records alone, fork workers
-    included, and no search window bounds which jobs have one.
+    Not a slice of the shared log, which is what the dashboard used to cut between
+    one job's "starting" marker and the next. Every flight writes that file, so
+    with two lanes a slice picked up the other lane's lines and ended when the
+    other lane started a job. This file holds the job's records alone, fork
+    workers included, and no search window bounds which jobs have one.
 
     Not gated on JOBS, like /result/{job_id}/plots: the file outlives the
     front-end that ran the job. A job with no log answers 200 with found=false.

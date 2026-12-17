@@ -1119,14 +1119,23 @@ function showLog(d, force) {
     return;
   }
   if (d.found === false) {
-    el("logtext").textContent =
-      "(no lines for this job in the last " + fmt.bytes(d.searched_bytes) + " of the log)";
+    // A job's log is written from its push on, so a job still PREPARED -- or one
+    // that failed at prepare -- has none.
+    if (!d.path) el("log-path").textContent = "";
+    el("logtext").textContent = d.path
+      ? "(no log for this job yet: one is written from its push on)"
+      : "(no job logs: DONUT_SERVER_STAMP_DIR is not set on the server)";
     return;
   }
   const pre = el("logtext");
   const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
   let text = d.text;
-  if (d.truncated) text = "… truncated, showing " + fmt.bytes(d.returned_bytes) + " …\n" + text;
+  // A job's log is cut from its start, the tail at whatever size it asked for.
+  if (d.truncated) {
+    text = (logMode === "job"
+      ? "… showing the end of a " + fmt.bytes(d.size) + " log …\n"
+      : "… truncated, showing " + fmt.bytes(d.returned_bytes) + " …\n") + text;
+  }
   pre.textContent = text;
   if (atBottom || force) pre.scrollTop = pre.scrollHeight;
 }
@@ -1177,7 +1186,7 @@ async function pollLog(force) {
       el("logtext").textContent = "(no jobs yet)";
       return;
     }
-    d = await api("/admin/log/" + encodeURIComponent(current.job_id));
+    d = await api("/admin/result/" + encodeURIComponent(current.job_id) + "/log");
   } else {
     const n = Math.max(4096, Math.min(1048576, Number(el("log-bytes").value) || 65536));
     const since = force ? "" : "&since_size=" + logSize;

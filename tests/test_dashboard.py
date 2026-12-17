@@ -173,7 +173,7 @@ def test_a_wrong_token_401s_the_data_routes_while_health_still_200s(monkeypatch)
     # itself succeeded as far as any client can tell.
     assert set(resp.json()) == {"status", "ready"}
 
-    for path in ("/admin/jobs", "/admin/log", "/admin/log/j1"):
+    for path in ("/admin/jobs", "/admin/log", "/admin/result/j1/log"):
         assert client.get(path, headers=wrong).status_code == 401, path
 
 
@@ -418,61 +418,6 @@ def test_log_tail_is_bounded_strips_ansi_and_tolerates_a_missing_file(monkeypatc
     size = huge["size"]
     unchanged = client.get(f"/admin/log?since_size={size}", headers=auth()).json()
     assert unchanged == {"unchanged": True, "exists": True, "size": size}
-
-
-def test_log_slice_cuts_between_markers(monkeypatch, tmp_path):
-    """The per-job slice, and its not-found path -- which an operator hits any time
-    they click a job older than the search window."""
-    path = tmp_path / "donut.log"
-    monkeypatch.setenv("DONUT_SERVER_LOG", str(path))
-    client = make_client(monkeypatch)
-
-    ids = ["aaaaaaaa-1111", "bbbbbbbb-2222", "cccccccc-3333"]
-    out = ["11:00:00 pid=1 INFO coordinator ready, pid 1, logging to x"]
-    for jid in ids:
-        out.append(f"11:00:01 pid=1 INFO coordinator: job {jid}: starting")
-        out.append(f"11:00:02 pid=2 INFO lsst.donutBlitzCorner: filler-for-{jid}")
-        out.append(f"11:00:03 pid=2 INFO lsst.donutBlitzCorner: more-for-{jid}")
-    path.write_text("\n".join(out) + "\n")
-
-    body = client.get(f"/admin/log/{ids[1]}", headers=auth()).json()
-    assert body["found"] is True
-    assert f"filler-for-{ids[1]}" in body["text"]
-    assert f"filler-for-{ids[0]}" not in body["text"]
-    assert f"filler-for-{ids[2]}" not in body["text"]
-    # Starts at the marker's own line, not mid-line.
-    assert body["text"].splitlines()[0].endswith(f"job {ids[1]}: starting")
-
-    resp = client.get("/admin/log/00000000-0000-0000-0000-000000000000", headers=auth())
-    assert resp.status_code == 200
-    assert resp.json()["found"] is False
-
-    # A restart also ends a job's output, so the last job's slice stops there.
-    path.write_text(
-        f"11:00:01 pid=1 INFO coordinator: job {ids[0]}: starting\n"
-        f"11:00:02 pid=2 INFO lsst.donutBlitzCorner: filler-for-{ids[0]}\n"
-        "11:05:00 pid=9 INFO coordinator: coordinator ready, pid 9, logging to x\n"
-        "11:05:01 pid=9 INFO lsst.donutBlitzCorner: after-the-restart\n"
-    )
-    body = client.get(f"/admin/log/{ids[0]}", headers=auth()).json()
-    assert f"filler-for-{ids[0]}" in body["text"]
-    assert "after-the-restart" not in body["text"]
-
-
-def test_log_slice_is_capped(monkeypatch, tmp_path):
-    """A crash-looping job emits far more than the measured ~40 KB, and the log is
-    never rotated, so the slice needs its own ceiling."""
-    path = tmp_path / "donut.log"
-    monkeypatch.setenv("DONUT_SERVER_LOG", str(path))
-    jid = "dddddddd-4444"
-    filler = "\n".join(f"11:00:02 pid=2 INFO noise {i:06d}" for i in range(30000))
-    path.write_text(f"11:00:01 pid=1 INFO coordinator: job {jid}: starting\n{filler}\n")
-    assert path.stat().st_size > logtail.SLICE_MAX_BYTES
-
-    body = logtail.job_slice(jid)
-    assert body["found"] is True
-    assert body["truncated"] is True
-    assert body["returned_bytes"] == logtail.SLICE_MAX_BYTES
 
 
 def job_log_record(message, levelname="INFO", process=4242, **extra):
