@@ -12,6 +12,8 @@ not be.
 """
 from __future__ import annotations
 
+import collections
+import json
 import os
 import re
 
@@ -23,11 +25,17 @@ MAX_TAIL_BYTES = 1024 * 1024
 SLICE_SEARCH_BYTES = 8 * 1024 * 1024
 # Cap on one job's returned slice: a crash-looping job emits far more than 40 KB.
 SLICE_MAX_BYTES = 512 * 1024
+# Cap on how much of a job's own JSON log is read. A real one is ~225 KB; a
+# crash-looping job's has no bound.
+JOB_LOG_MAX_BYTES = 4 * 1024 * 1024
 
 # LSST tasks colourize their own message text and configure_logging does not
 # strip it, so the file holds SGR sequences that render as literal "[1m[32m" in
 # a <pre>.
 _ANSI = re.compile(rb"\x1b\[[0-9;]*m")
+# The same, for a job's JSON log, where the escape arrives encoded as \u001b and
+# so can only be stripped after decoding.
+_ANSI_TEXT = re.compile(r"\x1b\[[0-9;]*m")
 
 # The only per-job delimiter in the file (coordinator.py:472). The task's own
 # logging knows nothing about jobs.
@@ -151,4 +159,71 @@ def job_slice(job_id: str) -> dict:
         "returned_bytes": end - begin,
         "truncated": truncated,
         "text": _clean(data[begin:end]),
+    }
+
+
+def _render_record(record: dict) -> str:
+    """One JSON record as a line of the shared log, so a job reads the same in both.
+
+    configure_logging's format, with the record's own asctime -- UTC to the
+    microsecond -- where the shared log has milliseconds.
+    """
+    line = (
+        f"{record.get('asctime', '')} pid={record.get('process', ''):<6} "
+        f"{record.get('levelname', ''):<7} {record.get('name', '')}: "
+        f"{record.get('message', '')}"
+    )
+    if record.get("exc_info"):
+        line += "\n" + record["exc_info"].rstrip("\n")
+    return line
+
+
+def read_job_log(path: str) -> dict:
+    """One job's own log, the file `coordinator.job_log` writes, rendered as text.
+
+    Falls back to the `.tmp`, which is either a job still running or the one
+    record of a coordinator killed mid-job -- the case an operator most needs a
+    log for. A file over the cap is read from its end rather than its start,
+    since the end is where a failed job's traceback is.
+    """
+    for candidate, partial in ((path, False), (path + ".tmp", True)):
+        try:
+            with open(candidate, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                start = max(0, size - JOB_LOG_MAX_BYTES)
+                f.seek(start)
+                data = f.read(JOB_LOG_MAX_BYTES)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        return {"path": path, "found": False}
+
+    lines = data.split(b"\n")
+    if start > 0:
+        # Otherwise the first line is the tail of a record.
+        lines = lines[1:]
+    rendered = []
+    levels: collections.Counter = collections.Counter()
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            # Only ever at an edge: the cut above, or the record a running job is
+            # writing as this reads.
+            continue
+        levels[record.get("levelname")] += 1
+        rendered.append(_render_record(record))
+
+    return {
+        "path": candidate,
+        "found": True,
+        "partial": partial,
+        "size": size,
+        "truncated": start > 0,
+        "records": len(rendered),
+        "levels": dict(levels),
+        "text": _ANSI_TEXT.sub("", "\n".join(rendered)),
     }

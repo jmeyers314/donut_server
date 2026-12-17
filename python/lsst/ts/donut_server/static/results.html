@@ -102,6 +102,14 @@
      rather than fixing a height, since the three plots have different aspects. */
   .fig img { display: block; width: 100%; height: auto; margin-top: 4px; background: #000; }
   .fig a { text-decoration: none; }
+  /* --- log --- */
+  #log { padding: 8px 14px; border-bottom: 1px solid var(--line); color: var(--dim); }
+  #log summary { cursor: pointer; }
+  #log summary b { color: var(--ink); font-weight: 600; }
+  #logtext {
+    margin: 8px 0 0; padding: 8px; background: #10131a; border: 1px solid var(--line);
+    max-height: 60vh; overflow: auto; white-space: pre; font-size: 12px; color: #c3cad6;
+  }
   #picker {
     display: none; position: absolute; right: 14px; top: 46px; z-index: 8;
     background: var(--panel); border: 1px solid var(--line); border-radius: 4px;
@@ -138,6 +146,13 @@
 <div class="banner" id="banner"></div>
 <div class="meta" id="meta"></div>
 <div id="plots"></div>
+<!-- The job's own log. Closed by default, since on a job that worked it is long
+     and rarely the point; load() opens it when there is no table to show, which
+     is a failed job, where the log is the point. -->
+<details id="log">
+  <summary><b>log</b>  <span class="dim" id="log-note"></span></summary>
+  <pre id="logtext"></pre>
+</details>
 <div class="bar">
   <span class="dim" id="page"></span>
   <button id="prev">← prev</button>
@@ -175,6 +190,9 @@ function banner(msg) {
   el("banner").classList.toggle("on", !!msg);
 }
 
+// Leaves the banner up on success: only a clean load() clears it. Otherwise the
+// exposure list or the log landing a moment after a failed job's 409 would wipe
+// the one place that says why it failed.
 async function api(path) {
   const r = await fetch(path, {cache: "no-store"});
   if (r.status === 401 || r.status === 403) {
@@ -188,7 +206,6 @@ async function api(path) {
     banner(r.status + " — " + (detail || r.statusText));
     return null;
   }
-  banner("");
   return r.json();
 }
 
@@ -201,6 +218,7 @@ let hidden = new Set();  // column names the picker has unchecked
 let failsOnly = false;
 let needle = "";
 let openRows = new Set();
+let noTable = false;     // the last load() for this job got no rows
 
 const num = (v) => (typeof v === "number");
 const fmt = (v, kind) => {
@@ -440,6 +458,8 @@ function renderPlots(p) {
     note = have
       ? "redraw failed, showing the previous " + have + ": " + p.error
       : "plotting failed: " + p.error;
+  } else if (p.job_state === "ERROR") {
+    note = "none: the job failed, so there is nothing to plot";
   } else if (!p.n_plot_flights) {
     note = "no plot flights running — restart the server with --num-plot-flights 1";
   } else {
@@ -449,7 +469,8 @@ function renderPlots(p) {
 
   // Offered whenever nothing is pending: that covers both "never drawn" and
   // "drawn, but you want them again after a config change".
-  if (p.n_plot_flights && p.state !== "queued" && p.state !== "drawing") {
+  if (p.n_plot_flights && p.state !== "queued" && p.state !== "drawing" &&
+      p.job_state !== "ERROR") {
     const btn = put(head, "button", have ? "redraw" : "draw plots");
     btn.onclick = async () => {
       btn.disabled = true;
@@ -519,6 +540,56 @@ async function pollPlots() {
   }
 }
 
+// ------------------------------------------------------------------ log
+
+// Fetched with the rows rather than on first open, so the summary line can say
+// how many warnings and errors are inside before anyone opens it. Not polled: a
+// job with a results page has finished, so its log is final.
+async function loadLog() {
+  const forJob = JOB;
+  const body = await api("/admin/result/" + encodeURIComponent(forJob) + "/log");
+  if (forJob !== JOB) return;
+  renderLog(body);
+}
+
+function renderLog(body) {
+  const note = el("log-note");
+  note.textContent = "";
+  note.className = "dim";
+  el("logtext").textContent = "";
+  if (!body) return;
+  if (!body.found) {
+    note.textContent = body.path
+      ? "none on disk for this job"
+      : "none: DONUT_SERVER_STAMP_DIR is not set on the server";
+    return;
+  }
+  const levels = body.levels || {};
+  const errors = (levels.ERROR || 0) + (levels.CRITICAL || 0);
+  const bits = [body.records + " records"];
+  if (levels.WARNING) bits.push(levels.WARNING + " warning" + (levels.WARNING === 1 ? "" : "s"));
+  if (errors) bits.push(errors + " error" + (errors === 1 ? "" : "s"));
+  if (body.partial) bits.push("unfinished: the job is still running, or its coordinator died mid-job");
+  if (body.truncated) bits.push("showing the end of " + (body.size / 1048576).toFixed(1) + " MB");
+  bits.push(body.path);
+  note.textContent = bits.join("  ·  ");
+  if (errors) note.className = "err";
+  el("logtext").textContent = body.text;
+  if (el("log").open) settleLog();
+}
+
+// Where a reader wants to start: at the end when the job has no table, since that
+// is where it stopped -- the traceback, or the last thing a killed coordinator was
+// doing -- and at the top otherwise.
+function settleLog() {
+  const pre = el("logtext");
+  pre.scrollTop = noTable ? pre.scrollHeight : 0;
+}
+
+// Also on open, because a closed <details> lays nothing out, so a scroll set while
+// it was closed is lost.
+el("log").addEventListener("toggle", () => { if (el("log").open) settleLog(); });
+
 // ------------------------------------------------------- exposure navigation
 
 // Newest first, exactly as /admin/exposures serves it, so index 0 is the newest
@@ -576,8 +647,10 @@ async function goTo(job_id) {
   // one's polling before it has an answer.
   plotState = null;
   el("plots").textContent = "";
+  renderLog(null);
   await load();
   pollPlots();
+  loadLog();
   // Last, not first: the step itself is already decided from the list in hand, so
   // this is only picking up exposures that landed since -- and doing it after the
   // rows means a slow refresh never delays the thing the operator pressed.
@@ -618,7 +691,15 @@ async function load() {
   const forJob = JOB;
   const body = await api("/admin/result/" + encodeURIComponent(forJob) +
                          "/rows?offset=" + offset + "&limit=" + limit);
-  if (!body || forJob !== JOB) return;
+  if (forJob !== JOB) return;
+  noTable = !body;
+  if (!body) {
+    // No table to show, which is almost always a failed job: the banner says
+    // why, and the log shows how.
+    el("log").open = true;
+    return;
+  }
+  banner("");
   const before = d;
   d = body;
   openRows.clear();
@@ -674,6 +755,7 @@ el("dl").onclick = async () => {
 
 load();
 pollPlots();
+loadLog();
 loadExposures();
 </script>
 </body>

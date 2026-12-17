@@ -107,9 +107,10 @@ _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 DASHBOARD_HTML = os.path.join(_STATIC, "dashboard.html")
 RESULTS_HTML = os.path.join(_STATIC, "results.html")
 
-# JOBS is unbounded and each DONE record holds ~200 KB of parquet, so the job
-# list is paged. Newest first, since that is what a dashboard reads.
-JOBS_PAGE_DEFAULT = 50
+# JOBS is unbounded, so the lists drawn from it in one piece are capped: the
+# plot survey and backfill, and the results page's exposure list. Newest first,
+# since that is what a dashboard reads. /admin/jobs is deliberately not one of
+# them; see its docstring.
 JOBS_PAGE_MAX = 500
 
 # The dashboard's timer-driven GETs. One open page issues a /health and an
@@ -239,6 +240,18 @@ def _stamp_path(job_id: str) -> Optional[str]:
     if not directory:
         return None
     return os.path.join(directory, f"{job_id}.parquet")
+
+
+def _job_log_path(job_id: str) -> Optional[str]:
+    """Where the coordinator writes this job's own log, or None when unset.
+
+    Mirrors coordinator.job_log_path, reading the environment directly for the
+    reason _stamp_path gives.
+    """
+    directory = os.environ.get("DONUT_SERVER_STAMP_DIR")
+    if not directory:
+        return None
+    return os.path.join(directory, f"{job_id}.log.json")
 
 
 def _plot_path(job_id: str, name: str, size: str) -> Optional[str]:
@@ -3040,9 +3053,9 @@ async def results_page(job_id: str):
 def _job_row(job_id: str, record: JobRecord, now: float) -> dict:
     """One row for /admin/jobs.
 
-    `table_parquet` is deliberately never read: at ~200 KB a record, a page of 50
-    polled once a second would be 10 MB/s of base64. Its size is already an int in
-    the summary (coordinator.py:520).
+    `table_parquet` is deliberately never read: at ~200 KB a record, even 50 rows
+    polled once a second would be 10 MB/s of base64, and the dashboard polls every
+    row. Its size is already an int in the summary (coordinator.py:520).
     """
     result = record.result or {}
     summary = result.get("summary") or {}
@@ -3102,18 +3115,26 @@ async def admin_exposures(response: Response, limit: int = JOBS_PAGE_MAX):
 
 
 @app.get("/admin/jobs", dependencies=[Depends(check_auth)])
-async def admin_jobs(response: Response, limit: int = JOBS_PAGE_DEFAULT):
+async def admin_jobs(response: Response, limit: Optional[int] = None):
     """The job list, newest first. The one thing no existing endpoint can produce:
     /health carries counts but no ids, and /status and /result both need an id
     you already have.
 
-    O(limit), not O(len(JOBS)): JOBS is insertion-ordered, so the newest rows are
-    the tail and islice(reversed(...)) stops after `limit` of them. Iterating the
+    The whole history unless `limit` is given, and uncapped either way: the
+    dashboard's table is a scroll box over all of it, so a ceiling here would
+    only make it quietly stop being the full list. That is O(len(JOBS)) on a 1 Hz
+    poll, which a row can afford because it carries neither the parquet (see
+    _job_row) nor the config dump (coordinator.py, the prepare reply). A
+    front-end left up for many nights is where a per-day view takes over.
+
+    `limit` keeps the newest rows: JOBS is insertion-ordered, so they are the
+    tail, and islice(reversed(...)) stops after `limit` of them. Iterating the
     live view is safe here because this coroutine never awaits, and the only other
     writer -- FlightPool._fail_jobs on the reader thread -- mutates records rather
     than the dict.
     """
-    limit = max(1, min(JOBS_PAGE_MAX, limit))
+    if limit is not None:
+        limit = max(1, limit)
     now = time.monotonic()
     items = itertools.islice(reversed(JOBS.items()), limit)
     rows = [_job_row(job_id, record, now) for job_id, record in items]
@@ -3136,7 +3157,7 @@ async def admin_jobs(response: Response, limit: int = JOBS_PAGE_DEFAULT):
     }
 
 
-# Both log routes are sync `def`, unlike every other route here: Starlette runs a
+# The log routes are sync `def`, unlike most routes here: Starlette runs a
 # non-async route in its threadpool, which keeps this file I/O off the event loop
 # that is also servicing a 308 MB push.
 @app.get("/admin/log", dependencies=[Depends(check_auth)])
@@ -3206,3 +3227,27 @@ def admin_log_job(response: Response, job_id: str):
     """
     response.headers.update(_NO_STORE)
     return logtail.job_slice(job_id)
+
+
+@app.get("/admin/result/{job_id}/log", dependencies=[Depends(check_auth)])
+def admin_result_log(response: Response, job_id: str):
+    """One job's own log, for the results page: the `<job_id>.log.json` the
+    coordinator writes beside the job's result table, rendered as text.
+
+    Not /admin/log/{job_id}, which cuts the job out of the shared log between its
+    "starting" marker and the next one. Every flight writes that file, so with
+    two lanes the slice picks up the other lane's lines and ends when the other
+    lane starts a job. This file holds the job's records alone, fork workers
+    included, and no search window bounds which jobs have one.
+
+    Not gated on JOBS, like /result/{job_id}/plots: the file outlives the
+    front-end that ran the job. A job with no log answers 200 with found=false.
+    """
+    # Validated because it is joined onto the stamp dir, like the plot routes.
+    if not _JOB_ID_OK.fullmatch(job_id):
+        raise HTTPException(400, "malformed job id")
+    response.headers.update(_NO_STORE)
+    path = _job_log_path(job_id)
+    if path is None:
+        return {"job_id": job_id, "path": None, "found": False}
+    return {"job_id": job_id, **logtail.read_job_log(path)}

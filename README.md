@@ -109,6 +109,11 @@ records = ButlerLogRecords.from_file("stamps/<job_id>.log.json")
 A `.log.json.tmp` is the log of a job whose coordinator died mid-job, so it is worth reading
 before deleting. A failed job's log ends with the error and its traceback.
 
+The results page shows this log as text, under **log**, from `GET /admin/result/<job_id>/log`
+(falling back to the `.tmp`, and reading the last 4 MB of a larger file). The dashboard's own
+*current job* log tab is a different thing: a slice of the shared `donut_server.log`, which every
+flight writes, so with two flights it mixes in the other lane's lines.
+
 ```zsh
 export DONUT_SERVER_RAW_DIR=$PWD/raw
 export DONUT_SERVER_STAMP_DIR=$PWD/stamps
@@ -688,12 +693,18 @@ question it answers is whether a lane is pulling its weight, and a counter that 
 respawn would look like that one while answering something else. A plot flight's row reports the same
 field as `drawn`, counting completed draws.
 
+The job table lists every job since the front-end came up, newest first, in a box that scrolls on
+its own (about 15 rows tall) so the detail panel below it stays put. Scrolled down, the view holds
+still as new jobs arrive above it; at the top, new jobs scroll in. A finished job links to its
+results page as **view**. A failed job links to the same page as **log**, which opens the log and
+scrolls it to the traceback.
+
 The job table's rows are clickable: a click **pins** that job, and the detail panel below — phase
 bar, prepare timings, summary, and the quantum (`visit`, `group`, `n_raws`, `n_refcat_shards`,
 `n_input_datasets`) — follows the pinned job instead of the newest one. Click the same row again,
 press Escape, or use the *unpin* button to go back to following. The pin never touches the per-flight
-state machines, which always show live state, and it releases itself if the pinned job falls off the
-end of `limit`.
+state machines, which always show live state, and it releases itself if the front-end restarts and
+forgets the pinned job.
 
 Below the per-flight job panels, **plot flights** get one compact row each — no state machine, since
 nothing is blocked on a plot and the only questions are whether it is up and how far behind. Each row

@@ -122,6 +122,12 @@
   tbody tr.sel td { background: #1b2735; }
   tbody tr.pin td { background: #24303f; box-shadow: inset 0 0 0 1px var(--live); }
   td.num, th.num { text-align: right; }
+  /* The job table scrolls in its own box, over the whole history, so the detail
+     panel below stays put however long the night gets. 32em is ~15 rows. The
+     browser's scroll anchoring is off because renderJobs keeps the view steady
+     itself: every poll rebuilds the rows, which leaves it nothing to anchor to. */
+  .jobwrap { max-height: 32em; overflow: auto; overflow-anchor: none; }
+  .jobwrap thead th { position: sticky; top: 0; z-index: 1; background: var(--bg); }
   .s-DONE { color: var(--ok); }
   .s-ERROR { color: var(--bad); }
   .s-COMPUTING, .s-RECEIVING, .s-PREPARED { color: var(--live); }
@@ -311,14 +317,12 @@ config error that retrying cannot fix. The other flights keep serving.</title>
 <section>
   <h2>Jobs <span class="note" id="jobs-note"></span></h2>
   <div class="ctl">
-    <label for="limit">limit</label>
-    <input type="number" id="limit" value="50" min="1" max="500">
     <!-- Hidden until a row is pinned: with nothing pinned there is nothing to
          clear, and a permanently visible dead button invites the question of what
          it would do. -->
     <button id="unpin" style="display:none">unpin — follow the newest job</button>
   </div>
-  <table>
+  <div class="jobwrap" id="jobs-wrap"><table>
     <thead><tr>
       <!-- `flight` rather than `blob`: the push size is the same ~308 MB on every
            job, so the column never said anything, while which lane ran a job is
@@ -328,7 +332,8 @@ config error that retrying cannot fix. The other flights keep serving.</title>
            `runQuantum` and `parquet` are gone for the same reason: runQuantum is
            most of `coord total` on every job, and is broken out exactly against
            it in the detail panel's phase bar; the parquet size tracks `rows` and
-           is on the download itself. Neither distinguished one row from another. -->
+           is on the results page's download. Neither distinguished one row from
+           another. -->
       <th>job</th><th class="num">flight</th><th class="num">visit</th>
       <th>state</th><th>created</th>
       <th class="num">age</th>
@@ -337,7 +342,7 @@ config error that retrying cannot fix. The other flights keep serving.</title>
       <th>results</th>
     </tr></thead>
     <tbody id="jobs-body"></tbody>
-  </table>
+  </table></div>
   <div id="detail"></div>
 </section>
 
@@ -830,8 +835,8 @@ function renderJobs(d) {
   lastJobs = d;
   jobs = d.jobs;
   const was = current;
-  // A pin wins, but only while that job is still in the page: `limit` is finite and
-  // the history grows, so a pinned job eventually falls off the end -- at which
+  // A pin wins, but only while that job is still in the list. The list is the whole
+  // history, so that is until the front-end restarts and forgets it -- at which
   // point following the newest again is better than an empty panel.
   const held = pinned ? jobs.find((x) => x.job_id === pinned) : null;
   if (pinned && !held) {
@@ -847,7 +852,6 @@ function renderJobs(d) {
   for (const state of JOB_STATES) {
     if (d.counts[state]) note.push(d.counts[state] + " " + state);
   }
-  if (d.returned < d.total) note.push("showing newest " + d.returned);
   el("jobs-note").textContent = note.join("  ·  ");
 
   // A job reaching DONE wrote a stamp table, so the backfill scan's "on disk"
@@ -867,6 +871,11 @@ function renderJobs(d) {
     pollLog(true);
   }
 
+  // Newest first, so a new job lands above the rows an operator has scrolled down
+  // to read. Shifting the view by whatever was added keeps those rows still; at
+  // the very top it stays at the top, so new jobs scroll into view.
+  const wrap = el("jobs-wrap");
+  const scrolled = wrap.scrollTop, height = wrap.scrollHeight;
   const body = el("jobs-body");
   body.textContent = "";
   for (const j of jobs) {
@@ -875,7 +884,7 @@ function renderJobs(d) {
     // reads as pinned rather than looking like nothing happened.
     if (j.job_id === pinned) tr.className = "pin";
     else if (current && j.job_id === current.job_id) tr.className = "sel";
-    // On the row, not on each cell: the two links inside the results cell call
+    // On the row, not on each cell: the link inside the results cell calls
     // stopPropagation, so opening a result does not also pin its row.
     tr.onclick = () => pin(j.job_id);
     tr.title = "click for this job's detail; click again to follow the newest";
@@ -897,37 +906,23 @@ function renderJobs(d) {
     put(tr, "td", fmt.num(s.n_detectors), "num");
     put(tr, "td", s.n_groups === undefined ? "–" : s.n_groups_succeeded + "/" + s.n_groups, "num");
     const td = put(tr, "td");
-    if (j.has_table) {
+    // The results page, which also carries the job's log. A failed job has no
+    // table, but its log is what there is to read -- it ends in the traceback --
+    // so it gets the same page, named for what is on it.
+    if (j.has_table || j.state === "ERROR") {
       // A real href to /results/<id>, so middle-click and cmd-click open a tab the
       // way they should.
-      const view = put(td, "a", "view");
+      const view = put(td, "a", j.has_table ? "view" : "log");
       view.href = "/results/" + encodeURIComponent(j.job_id);
       view.target = "_blank";
       view.rel = "noopener";
       view.onclick = (ev) => ev.stopPropagation();
-      td.appendChild(document.createTextNode("  "));
-      // Fetched and saved as a blob rather than a plain href, so the file lands
-      // named after its job id instead of "table".
-      const dl = put(td, "a", ".parquet");
-      dl.href = "#";
-      dl.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); download(j); };
     } else {
       td.textContent = "–";
     }
   }
+  if (scrolled > 0) wrap.scrollTop = scrolled + wrap.scrollHeight - height;
   renderDetail();
-}
-
-async function download(j) {
-  const r = await fetch(j.table_url);
-  if (!r.ok) { banner("download", "download failed: " + r.status + " " + j.table_url); return; }
-  banner("download", null);
-  const url = URL.createObjectURL(await r.blob());
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = j.job_id + ".parquet";
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 const short = (id) => id.slice(0, 8) + "…";
@@ -1169,8 +1164,7 @@ async function pollHealth() {
 }
 
 async function pollJobs() {
-  const limit = Math.max(1, Math.min(500, Number(el("limit").value) || 50));
-  const d = await api("/admin/jobs?limit=" + limit);
+  const d = await api("/admin/jobs");
   if (!d) return;
   lastOk = Date.now();
   renderJobs(d);

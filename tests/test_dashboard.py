@@ -11,6 +11,7 @@ none of the routes under test touch one.
 from __future__ import annotations
 
 import io
+import json
 import logging
 
 import pytest
@@ -176,22 +177,31 @@ def test_a_wrong_token_401s_the_data_routes_while_health_still_200s(monkeypatch)
         assert client.get(path, headers=wrong).status_code == 401, path
 
 
-def test_admin_jobs_is_newest_first_and_capped(monkeypatch):
+def test_admin_jobs_is_newest_first_and_whole_by_default(monkeypatch):
     """islice(reversed(...)) is one character from wrong, and the wrong direction
     gives a dashboard that silently only ever shows the *oldest* jobs -- which
-    looks fine on an empty history and is wrong forever after."""
+    looks fine on an empty history and is wrong forever after.
+
+    And no ceiling: the dashboard's table scrolls over the whole history, so a cap
+    would make it quietly stop being the full list. One past the other job lists'
+    ceiling, to show this one is not sharing it."""
+    n = server.JOBS_PAGE_MAX + 1
     jobs = {
-        f"job{i}": JobRecord(job_id=f"job{i}", state=JobState.DONE) for i in range(5)
+        f"job{i}": JobRecord(job_id=f"job{i}", state=JobState.DONE) for i in range(n)
     }
     client = make_client(monkeypatch, jobs)
 
+    body = client.get("/admin/jobs", headers=auth()).json()
+    assert body["returned"] == body["total"] == n
+    assert body["limit"] is None
+    assert body["jobs"][0]["job_id"] == f"job{n - 1}"
+    assert body["jobs"][-1]["job_id"] == "job0"
+
     body = client.get("/admin/jobs?limit=2", headers=auth()).json()
-    assert [row["job_id"] for row in body["jobs"]] == ["job4", "job3"]
-    assert body["total"] == 5
+    assert [row["job_id"] for row in body["jobs"]] == [f"job{n - 1}", f"job{n - 2}"]
+    assert body["total"] == n
     assert body["returned"] == 2
 
-    body = client.get("/admin/jobs?limit=99999", headers=auth()).json()
-    assert body["limit"] == server.JOBS_PAGE_MAX
     assert client.get("/admin/jobs?limit=0", headers=auth()).json()["limit"] == 1
 
 
@@ -465,6 +475,99 @@ def test_log_slice_is_capped(monkeypatch, tmp_path):
     assert body["returned_bytes"] == logtail.SLICE_MAX_BYTES
 
 
+def job_log_record(message, levelname="INFO", process=4242, **extra):
+    """One line of a job's `.log.json`, shaped as JsonLogFormatter writes it.
+
+    By hand rather than through the formatter, which would import the stack.
+    """
+    record = {
+        "name": "lsst.donutBlitzCorner", "asctime": "2026-12-17T18:34:37.921101Z",
+        "message": message, "levelno": 20, "levelname": levelname,
+        "filename": "x.py", "pathname": "/x.py", "lineno": 1, "funcName": "f",
+        "process": process, "processName": "MainProcess",
+        "MDC": {"LABEL": "donutBlitzCorner", "RUN": "donut_server"},
+        **extra,
+    }
+    return json.dumps(record)
+
+
+def test_result_log_renders_the_jobs_own_records(monkeypatch, tmp_path):
+    """The results page's log: the job's JSON records as the shared log's lines,
+    with the traceback a failed job ends on, and color stripped -- in this file
+    the escape arrives as \\u001b, which the shared log's byte regex never sees."""
+    monkeypatch.setenv("DONUT_SERVER_STAMP_DIR", str(tmp_path))
+    client = make_client(monkeypatch)
+    jid = "aaaaaaaa-1111"
+    (tmp_path / f"{jid}.log.json").write_text("\n".join([
+        job_log_record("job aaaaaaaa-1111: starting"),
+        job_log_record("\x1b[1m\x1b[32mcolored\x1b[0m", process=99),
+        job_log_record("careful", levelname="WARNING"),
+        job_log_record("job aaaaaaaa-1111: failed", levelname="ERROR",
+                       exc_info="Traceback (most recent call last):\nRuntimeError: boom\n"),
+    ]) + "\n")
+
+    assert client.get(f"/admin/result/{jid}/log").status_code == 401
+    body = client.get(f"/admin/result/{jid}/log", headers=auth()).json()
+    assert body["found"] is True
+    assert body["partial"] is False
+    assert body["truncated"] is False
+    assert body["records"] == 4
+    assert body["levels"] == {"INFO": 2, "WARNING": 1, "ERROR": 1}
+    lines = body["text"].splitlines()
+    assert lines[0] == ("2026-12-17T18:34:37.921101Z pid=4242   INFO    "
+                        "lsst.donutBlitzCorner: job aaaaaaaa-1111: starting")
+    assert lines[1].endswith(": colored")
+    assert "\x1b" not in body["text"]
+    assert lines[-2:] == ["Traceback (most recent call last):", "RuntimeError: boom"]
+
+
+def test_result_log_falls_back_to_the_tmp_and_answers_not_found(monkeypatch, tmp_path):
+    """The `.tmp` is the one record of a coordinator killed mid-job, so it is
+    served, flagged; and no log at all is a 200, like the shared log's slice."""
+    client = make_client(monkeypatch)
+    jid = "bbbbbbbb-2222"
+
+    monkeypatch.delenv("DONUT_SERVER_STAMP_DIR", raising=False)
+    body = client.get(f"/admin/result/{jid}/log", headers=auth()).json()
+    assert body == {"job_id": jid, "path": None, "found": False}
+
+    monkeypatch.setenv("DONUT_SERVER_STAMP_DIR", str(tmp_path))
+    resp = client.get(f"/admin/result/{jid}/log", headers=auth())
+    assert resp.status_code == 200
+    assert resp.json()["found"] is False
+
+    # The record a running job is writing as this reads is cut off mid-line.
+    (tmp_path / f"{jid}.log.json.tmp").write_text(
+        job_log_record("still going") + "\n" + job_log_record("half")[:20])
+    body = client.get(f"/admin/result/{jid}/log", headers=auth()).json()
+    assert body["found"] is True
+    assert body["partial"] is True
+    assert body["path"].endswith(".log.json.tmp")
+    assert body["records"] == 1
+
+    # Joined onto the stamp dir, so validated like the plot routes.
+    assert client.get("/admin/result/a.b/log", headers=auth()).status_code == 400
+
+
+def test_result_log_reads_a_long_file_from_its_end(monkeypatch, tmp_path):
+    """A failed job's traceback is its last record, so an over-cap file keeps the
+    end, dropping the record the cut lands in."""
+    monkeypatch.setenv("DONUT_SERVER_STAMP_DIR", str(tmp_path))
+    monkeypatch.setattr(logtail, "JOB_LOG_MAX_BYTES", 4096)
+    jid = "cccccccc-3333"
+    records = [job_log_record(f"noise {i:04d}") for i in range(100)]
+    records.append(job_log_record("the end", levelname="ERROR"))
+    (tmp_path / f"{jid}.log.json").write_text("\n".join(records) + "\n")
+
+    body = make_client(monkeypatch).get(f"/admin/result/{jid}/log", headers=auth()).json()
+    assert body["truncated"] is True
+    assert body["size"] > 4096
+    assert 0 < body["records"] < 100
+    lines = body["text"].splitlines()
+    assert lines[-1].endswith(": the end")
+    assert all(": noise " in line for line in lines[:-1])
+
+
 # ------------------------------------------------------------- access log filter
 
 def access_record(method="GET", path="/health", status=200):
@@ -685,6 +788,7 @@ def test_results_rows_and_page_reject_the_unviewable(monkeypatch):
     # fails at request time in the browser, where no test would see it.
     assert 'id="older"' in page.text and 'id="newer"' in page.text
     assert "/admin/exposures" in page.text
+    assert '"/log"' in page.text
 
 
 # ------------------------------------------------------- config overrides (-c/-C)

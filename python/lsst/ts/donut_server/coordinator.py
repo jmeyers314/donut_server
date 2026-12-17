@@ -2076,10 +2076,10 @@ def coordinator_main(conn, shm_name: str) -> None:
                 try:
                     prepared = ensure_prepared(command)
                     # config_dump sits beside `timings`, never inside it: the
-                    # front-end stores timings on every JobRecord and returns them
-                    # 50 rows at a time from /admin/jobs at 1 Hz, where ~77 KB a row
-                    # would be catastrophic. Sent on the reused path too, so a
-                    # re-prime that hit the guard still refreshes the cache.
+                    # front-end stores timings on every JobRecord and returns every
+                    # row from /admin/jobs at 1 Hz, where ~77 KB a row would be
+                    # catastrophic. Sent on the reused path too, so a re-prime that
+                    # hit the guard still refreshes the cache.
                     #
                     # The front-end never inspects prepared_key -- it is opaque
                     # data to store on the JobRecord and echo back verbatim on
