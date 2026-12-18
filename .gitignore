@@ -7,6 +7,9 @@
 # Working directory to track BTS/SUMMIT manifests
 /manifests/
 
+# Logs working directory
+/logs/
+
 # DAQ-native exposures the producers read, and the tree a BTS replay's original
 # metadata is looked up in. 1.2 GB for ten exposures, so a stray `git add -A`
 # after an afternoon of testing would try to stage all of it.
